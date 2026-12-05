@@ -184,10 +184,10 @@ export function useAuth(): UseAuthReturn {
       })
 
     const signInData = await callWithNuxt(nuxt, fetchSignIn)
-    const signInUrl = extractRedirectUrl(signInData)
+    const redirectUrl = extractRedirectUrl(signInData)
 
     if (redirect || !isSupportingReturn) {
-      const href = signInUrl ?? callbackUrl ?? hrefSignInAllProviderPage
+      const href = redirectUrl ?? callbackUrl ?? hrefSignInAllProviderPage
       const navigationResult = await navigateToAuthPageWN(nuxt, href)
 
       // We use `http://_` as a base to allow relative URLs in `callbackUrl`. We only need the `error` query param
@@ -203,7 +203,7 @@ export function useAuth(): UseAuthReturn {
     }
 
     // The request did not reach the authjs handler or returned an unexpected response
-    if (!signInUrl) {
+    if (!redirectUrl) {
       return {
         error: 'SignInError',
         ok: false,
@@ -214,14 +214,14 @@ export function useAuth(): UseAuthReturn {
     }
 
     // At this point the request succeeded (i.e., it went through)
-    const error = new URL(signInUrl).searchParams.get('error')
+    const error = new URL(redirectUrl).searchParams.get('error')
     await getSession()
 
     return {
       error,
       status: 200,
       ok: true,
-      url: error ? null : signInUrl,
+      url: error ? null : redirectUrl,
       navigationResult: undefined,
     }
   }
