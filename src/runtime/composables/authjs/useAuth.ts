@@ -11,6 +11,7 @@ import { useTypedBackendConfig } from '../../helpers'
 import { getRequestURL } from '../common/getRequestURL'
 import { determineCallbackUrl } from '../../utils/callbackUrl'
 import type { SessionData } from './useAuthState'
+import { unwrapRedirectUrl } from './utils/redirectUrl'
 import { navigateToAuthPageWN } from './utils/navigateToAuthPage'
 import type { NuxtApp } from '#app/nuxt'
 import { callWithNuxt } from '#app/nuxt'
@@ -39,6 +40,11 @@ interface SignInResult {
 }
 
 export interface SignInFunc {
+  /**
+   * @throws {FetchError} When a request to the auth endpoint fails without a usable response
+   * @throws {NuxtAuthUnexpectedResponseError} When the auth endpoint succeeds without a redirect `url`
+   * @throws {NuxtAuthFetchConfigurationError} When the request would recurse into the auth endpoint
+   */
   (
     provider: SupportedProviders,
     signInOptions?: SecondarySignInOptions,
@@ -48,6 +54,11 @@ export interface SignInFunc {
 }
 
 export interface SignOutFunc<T = unknown> {
+  /**
+   * @throws {FetchError} When a request to the auth endpoint fails without a usable response
+   * @throws {NuxtAuthUnexpectedResponseError} When the auth endpoint succeeds without a redirect `url`
+   * @throws {NuxtAuthFetchConfigurationError} When the request would recurse into the auth endpoint
+   */
   (options?: SignOutOptions): Promise<T | undefined>
 }
 
@@ -87,6 +98,10 @@ export function useAuth(): UseAuthReturn {
    * @param provider - Provider to trigger sign in flow for. Leave empty to show page with all providers
    * @param options - Sign in options, everything you pass here will be passed with the body of the sign-in request. You can use this to include provider-specific data, e.g., the username and password for the `credential` flow
    * @param authorizationParams - Everything you put in here is passed along as url-parameters in the sign-in request. https://github.com/nextauthjs/next-auth/blob/733fd5f2345cbf7c123ba8175ea23506bcb5c453/packages/next-auth/src/react/types.ts#L44-L49
+   *
+   * @throws {FetchError} When a request to the auth endpoint fails without a usable response
+   * @throws {NuxtAuthUnexpectedResponseError} When the auth endpoint succeeds without a redirect `url`
+   * @throws {NuxtAuthFetchConfigurationError} When the request would recurse into the auth endpoint
    */
   async function signIn(
     provider: SupportedProviders,
@@ -162,6 +177,10 @@ export function useAuth(): UseAuthReturn {
       json: true
     })
 
+    // The error is kept instead of rethrown: authjs responds to failed sign-in attempts with a non-2xx status
+    // and a JSON body containing the redirect `url` (e.g. `?error=CredentialsSignin`).
+    // `unwrapRedirectUrl` rethrows it when there is no `url` to use, see #823
+    let fetchError: unknown
     const fetchSignIn = () => _fetch<{ url: string }>(
       nuxt,
       `/${action}/${provider}`,
@@ -173,35 +192,38 @@ export function useAuth(): UseAuthReturn {
       },
       /* proxyCookies = */ true
     )
-      .catch<Record<string, any>>((error: { data: any }) => error.data)
+      .catch<unknown>((error) => {
+        fetchError = error
+        return error?.data
+      })
 
     const signInData = await callWithNuxt(nuxt, fetchSignIn)
+    const redirectUrl = unwrapRedirectUrl(signInData, fetchError)
 
     if (redirect || !isSupportingReturn) {
-      const href = signInData.url ?? callbackUrl
-      const navigationResult = await navigateToAuthPageWN(nuxt, href)
+      const navigationResult = await navigateToAuthPageWN(nuxt, redirectUrl)
 
-      // We use `http://_` as a base to allow relative URLs in `callbackUrl`. We only need the `error` query param
-      const error = new URL(href, 'http://_').searchParams.get('error')
+      // We use `http://_` as a base to allow relative URLs. We only need the `error` query param
+      const error = new URL(redirectUrl, 'http://_').searchParams.get('error')
 
       return {
         error,
         ok: true,
         status: 302,
-        url: href,
+        url: redirectUrl,
         navigationResult,
       }
     }
 
     // At this point the request succeeded (i.e., it went through)
-    const error = new URL(signInData.url).searchParams.get('error')
+    const error = new URL(redirectUrl).searchParams.get('error')
     await getSession()
 
     return {
       error,
       status: 200,
       ok: true,
-      url: error ? null : signInData.url,
+      url: error ? null : redirectUrl,
       navigationResult: undefined,
     }
   }
@@ -288,6 +310,10 @@ export function useAuth(): UseAuthReturn {
    * Sign out the current user.
    *
    * @param signOutOptions - Options for sign out, e.g., to `redirect` the user to a specific page after sign out has completed
+   *
+   * @throws {FetchError} When a request to the auth endpoint fails without a usable response
+   * @throws {NuxtAuthUnexpectedResponseError} When the auth endpoint succeeds without a redirect `url`
+   * @throws {NuxtAuthFetchConfigurationError} When the request would recurse into the auth endpoint
    */
   async function signOut(signOutOptions?: SignOutOptions) {
     const { callbackUrl: userCallbackUrl, redirect = true } = signOutOptions ?? {}
@@ -304,6 +330,8 @@ export function useAuth(): UseAuthReturn {
       throw createError({ statusCode: 400, message: 'Could not fetch CSRF Token for signing out' })
     }
 
+    // See `signIn` for why the error is kept instead of rethrown
+    let fetchError: unknown
     const signoutData = await _fetch<{ url: string }>(nuxt, '/signout', {
       method: 'POST',
       headers: {
@@ -317,11 +345,14 @@ export function useAuth(): UseAuthReturn {
           json: 'true'
         })
       }
-    }).catch(error => error.data)
+    }).catch((error) => {
+      fetchError = error
+      return error?.data
+    })
+    const redirectUrl = unwrapRedirectUrl(signoutData, fetchError)
 
     if (redirect) {
-      const url = signoutData.url ?? callbackUrl
-      return navigateToAuthPageWN(nuxt, url)
+      return navigateToAuthPageWN(nuxt, redirectUrl)
     }
 
     await getSession()
