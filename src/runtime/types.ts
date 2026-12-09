@@ -566,7 +566,7 @@ export interface SecondarySignInOptions extends Record<string, unknown> {
   callbackUrl?: string
   /**
    * Whether to redirect users after the method succeeded.
-   * Note that redirect will always happen on a failure for `authjs` provider.
+   * For the `authjs` provider, `false` is only respected by `credentials` and `email` providers, others always redirect.
    *
    * @default true
    */
@@ -596,6 +596,12 @@ export interface SignUpOptions extends SecondarySignInOptions {
 
 export interface SignOutOptions {
   callbackUrl?: string
+  /**
+   * Whether to navigate after the sign-out request succeeded.
+   * When `false`, no navigation happens.
+   *
+   * @default true
+   */
   redirect?: boolean
   external?: boolean
 }
