@@ -1,5 +1,4 @@
 import { getHeader } from 'h3'
-import authMiddleware from './middleware/sidebase-auth'
 import { getNitroRouteRules } from './utils/kit'
 import { NuxtAuthFetchConfigurationError } from './utils/error'
 import { resolveApiBaseURL } from './utils/url'
@@ -84,8 +83,9 @@ export default defineNuxtPlugin(async (nuxtApp) => {
     globalAppMiddleware === true
     || (typeof globalAppMiddleware === 'object' && globalAppMiddleware.isEnabled)
   ) {
-    addRouteMiddleware('auth', authMiddleware, {
+    const { default: authMiddleware } = await import('./middleware/sidebase-auth')
+    nuxtApp.runWithContext(() => addRouteMiddleware('auth', authMiddleware, {
       global: true
-    })
+    }))
   }
 })

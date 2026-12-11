@@ -1,14 +1,36 @@
 import { createPage, setup } from '@nuxt/test-utils/e2e'
 import { expect as playwrightExpect } from '@nuxt/test-utils/playwright'
-import { describe, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 const STATUS_AUTHENTICATED = 'authenticated'
 const STATUS_UNAUTHENTICATED = 'unauthenticated'
 
 describe('local Provider', async () => {
+  const middlewareWarnings: string[] = []
   await setup({
     runner: 'vitest',
-    browser: true
+    browser: true,
+    nuxtConfig: {
+      hooks: {
+        'vite:extendConfig': (config) => {
+          const logger = config.customLogger
+          if (!logger) {
+            return
+          }
+          const warn = logger.warn.bind(logger)
+          logger.warn = (message, options) => {
+            if (message.includes('sidebase-auth') && message.includes('dynamic import will not move module into another chunk')) {
+              middlewareWarnings.push(message)
+            }
+            warn(message, options)
+          }
+        }
+      }
+    }
+  })
+
+  it('builds without conflicting imports of the auth middleware', () => {
+    expect(middlewareWarnings).toEqual([])
   })
 
   it('load, sign in, reload, refresh, sign out', async () => {
