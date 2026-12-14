@@ -5,32 +5,41 @@ import { describe, expect, it } from 'vitest'
 const STATUS_AUTHENTICATED = 'authenticated'
 const STATUS_UNAUTHENTICATED = 'unauthenticated'
 
+const AUTH_MIDDLEWARE_MODULE_RE = /\/runtime\/middleware\/sidebase-auth\.\w+$/
+
 describe('local Provider', async () => {
-  const middlewareWarnings: string[] = []
+  // Modules that statically import the auth middleware.
+  // Key is vite build artifact, value is Module importers
+  const staticImporters: Record<string, readonly string[]> = {}
+
   await setup({
     runner: 'vitest',
     browser: true,
     nuxtConfig: {
-      hooks: {
-        'vite:extendConfig': (config) => {
-          const logger = config.customLogger
-          if (!logger) {
-            return
-          }
-          const warn = logger.warn.bind(logger)
-          logger.warn = (message, options) => {
-            if (message.includes('sidebase-auth') && message.includes('dynamic import will not move module into another chunk')) {
-              middlewareWarnings.push(message)
+      vite: {
+        plugins: [{
+          name: 'test:auth-middleware-importers',
+          buildEnd() {
+            for (const id of this.getModuleIds()) {
+              const info = AUTH_MIDDLEWARE_MODULE_RE.test(id) ? this.getModuleInfo(id) : null
+              if (info) {
+                staticImporters[this.environment.name] = info.importers
+              }
             }
-            warn(message, options)
           }
-        }
+        }]
       }
     }
   })
 
-  it('builds without conflicting imports of the auth middleware', () => {
-    expect(middlewareWarnings).toEqual([])
+  // Middleware is imported only once
+  // https://github.com/sidebase/nuxt-auth/issues/669
+  it('imports the auth middleware only dynamically', () => {
+    // This check covers the three possible cases:
+    // 1. Static import gets registered - the list won't be empty
+    // 2. Module missing from a build - the field on the object will be missing
+    // 3. Plugin never runs - the object itself will be empty
+    expect(staticImporters).toEqual({ client: [], ssr: [] })
   })
 
   it('load, sign in, reload, refresh, sign out', async () => {
