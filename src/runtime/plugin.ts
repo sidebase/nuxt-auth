@@ -84,8 +84,8 @@ export default defineNuxtPlugin(async (nuxtApp) => {
     || (typeof globalAppMiddleware === 'object' && globalAppMiddleware.isEnabled)
   ) {
     const { default: authMiddleware } = await import('./middleware/sidebase-auth')
-    nuxtApp.runWithContext(() => addRouteMiddleware('auth', authMiddleware, {
+    addRouteMiddleware('auth', authMiddleware, {
       global: true
-    }))
+    })
   }
 })
