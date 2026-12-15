@@ -1,14 +1,45 @@
 import { createPage, setup } from '@nuxt/test-utils/e2e'
 import { expect as playwrightExpect } from '@nuxt/test-utils/playwright'
-import { describe, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 const STATUS_AUTHENTICATED = 'authenticated'
 const STATUS_UNAUTHENTICATED = 'unauthenticated'
 
+const AUTH_MIDDLEWARE_MODULE_RE = /\/runtime\/middleware\/sidebase-auth\.\w+$/
+
 describe('local Provider', async () => {
+  // Modules that statically import the auth middleware.
+  // Key is vite build artifact, value is Module importers
+  const staticImporters: Record<string, readonly string[]> = {}
+
   await setup({
     runner: 'vitest',
-    browser: true
+    browser: true,
+    nuxtConfig: {
+      vite: {
+        plugins: [{
+          name: 'test:auth-middleware-importers',
+          buildEnd() {
+            for (const id of this.getModuleIds()) {
+              const info = AUTH_MIDDLEWARE_MODULE_RE.test(id) ? this.getModuleInfo(id) : null
+              if (info) {
+                staticImporters[this.environment.name] = info.importers
+              }
+            }
+          }
+        }]
+      }
+    }
+  })
+
+  // Middleware is imported only once
+  // https://github.com/sidebase/nuxt-auth/issues/669
+  it('imports the auth middleware only dynamically', () => {
+    // This check covers the three possible cases:
+    // 1. Static import gets registered - the list won't be empty
+    // 2. Module missing from a build - the field on the object will be missing
+    // 3. Plugin never runs - the object itself will be empty
+    expect(staticImporters).toEqual({ client: [], ssr: [] })
   })
 
   it('load, sign in, reload, refresh, sign out', async () => {
