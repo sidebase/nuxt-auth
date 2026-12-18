@@ -1,5 +1,6 @@
 import { readonly } from 'vue'
 import type { Ref } from 'vue'
+import { parse } from 'cookie-es'
 import type { CommonUseAuthReturn, GetSessionOptions, SecondarySignInOptions, SignOutOptions, SignUpOptions } from '../../types'
 import { jsonPointerGet, objectFromJsonPointer, useTypedBackendConfig } from '../../helpers'
 import { _fetch } from '../../utils/fetch'
@@ -246,14 +247,19 @@ export function useAuth(): UseAuthReturn {
     const { path, method } = config.refresh.endpoint
     const refreshRequestTokenPointer = config.refresh.token.refreshRequestTokenPointer
 
+    // Another tab may have rotated the tokens since this tab stored them
+    // https://github.com/sidebase/nuxt-auth/issues/1102
+    const currentToken = formatToken(readBrowserCookie(config.token.cookieName), config) ?? token.value
+    const currentRefreshToken = readBrowserCookie(config.refresh.token.cookieName) ?? refreshToken.value
+
     const headers = new Headers({
-      [config.token.headerName]: token.value
+      [config.token.headerName]: currentToken
     } as HeadersInit)
 
     const response = await _fetch<Record<string, any>>(nuxt, path, {
       method,
       headers,
-      body: objectFromJsonPointer(refreshRequestTokenPointer, refreshToken.value)
+      body: objectFromJsonPointer(refreshRequestTokenPointer, currentRefreshToken)
     })
 
     // Extract the new token from the refresh response
@@ -299,5 +305,24 @@ export function useAuth(): UseAuthReturn {
     signOut,
     signUp,
     refresh
+  }
+}
+
+/** Reads a cookie from `document.cookie`, decoding it the way `useCookie` does by default */
+function readBrowserCookie(name: string): string | null {
+  if (import.meta.server) {
+    return null
+  }
+  const value = parse(document.cookie, { filter: key => key === name })[name]
+  if (value === undefined) {
+    return null
+  }
+  try {
+    // `useCookie` stores strings that look like JSON (e.g. `123`) wrapped in quotes
+    const parsed = JSON.parse(value)
+    return typeof parsed === 'string' ? parsed : value
+  }
+  catch {
+    return value
   }
 }

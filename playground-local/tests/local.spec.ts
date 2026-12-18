@@ -1,9 +1,11 @@
-import { createPage, setup } from '@nuxt/test-utils/e2e'
+import { createPage, getBrowser, setup, url, waitForHydration } from '@nuxt/test-utils/e2e'
 import { expect as playwrightExpect } from '@nuxt/test-utils/playwright'
 import { describe, expect, it } from 'vitest'
 
 const STATUS_AUTHENTICATED = 'authenticated'
 const STATUS_UNAUTHENTICATED = 'unauthenticated'
+
+const IS_REFRESH_ENABLED = process.env.NUXT_AUTH_REFRESH_ENABLED !== 'false'
 
 const AUTH_MIDDLEWARE_MODULE_RE = /\/runtime\/middleware\/sidebase-auth\.\w+$/
 
@@ -16,6 +18,13 @@ describe('local Provider', async () => {
     runner: 'vitest',
     browser: true,
     nuxtConfig: {
+      auth: {
+        // Avoid automatic refresh impacting the test
+        sessionRefresh: {
+          enableOnWindowFocus: false,
+          enablePeriodically: false
+        }
+      },
       vite: {
         plugins: [{
           name: 'test:auth-middleware-importers',
@@ -120,5 +129,38 @@ describe('local Provider', async () => {
 
     // Since we use `preventLoginFlow`, status should be unauthenticated
     await playwrightExpect(status).toHaveText(STATUS_UNAUTHENTICATED)
+  })
+
+  // Tabs share the cookies, but each tab has its own state
+  // https://github.com/sidebase/nuxt-auth/issues/1102
+  it.skipIf(!IS_REFRESH_ENABLED)('refreshes with the tokens another tab has rotated', async () => {
+    // `createPage` opens an isolated context per page, tabs need to share the cookies
+    const context = await (await getBrowser()).newContext()
+    async function openTab() {
+      const tab = await context.newPage()
+      await tab.goto(url('/'))
+      await waitForHydration(tab, url('/'), 'hydration')
+      return tab
+    }
+
+    const tabA = await openTab()
+    await tabA.getByTestId('username').fill('multitab')
+    await tabA.getByTestId('password').fill('hunter2')
+    const loginResponse = tabA.waitForResponse(/\/api\/auth\/login/)
+    await tabA.getByTestId('submit').click()
+    await loginResponse
+    await playwrightExpect(tabA.getByTestId('status')).toHaveText(STATUS_AUTHENTICATED)
+
+    const tabB = await openTab()
+    await playwrightExpect(tabB.getByTestId('status')).toHaveText(STATUS_AUTHENTICATED)
+
+    const refreshResponseB = tabB.waitForResponse(/\/api\/auth\/refresh/)
+    await tabB.getByTestId('refresh').click()
+    expect((await refreshResponseB).status()).toBe(200)
+
+    const refreshResponseA = tabA.waitForResponse(/\/api\/auth\/refresh/)
+    await tabA.getByTestId('refresh').click()
+    expect((await refreshResponseA).status()).toBe(200)
+    await playwrightExpect(tabA.getByTestId('status')).toHaveText(STATUS_AUTHENTICATED)
   })
 })
