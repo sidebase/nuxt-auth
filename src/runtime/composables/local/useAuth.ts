@@ -326,4 +326,3 @@ function readBrowserCookie(name: string): string | null {
     return value
   }
 }
-
