@@ -1,4 +1,5 @@
-import { computed, shallowReactive } from 'vue'
+import { parse } from 'cookie-es'
+import { computed, effectScope, shallowReactive } from 'vue'
 import type { Ref, WritableComputedRef } from 'vue'
 
 /**
@@ -29,6 +30,34 @@ export function splitIntoChunks(value: string, chunkSize = COOKIE_CHUNK_SIZE): s
   return chunks
 }
 
+/** Joins chunks, starting from the first one and until one is missing. Returns `null` if there are none or they are malformed */
+function joinChunks(getChunk: (index: number) => string | null | undefined): string | null {
+  let encoded = ''
+  for (let index = 0, chunk = getChunk(0); chunk; chunk = getChunk(++index)) {
+    encoded += chunk
+  }
+  if (!encoded) {
+    return null
+  }
+
+  try {
+    return decodeURIComponent(encoded)
+  }
+  catch {
+    // Chunks are malformed (e.g. one of them is missing)
+    return null
+  }
+}
+
+/** Reads a value stored in chunks directly from a cookie string, e.g. `document.cookie` */
+export function readChunksFromCookieString(cookieString: string, name: string): string | null {
+  const cookies = parse(cookieString, {
+    filter: key => key.startsWith(`${name}.`),
+    decode: RAW_COOKIE_CODEC.decode
+  })
+  return joinChunks(index => cookies[getChunkCookieName(name, index)])
+}
+
 /**
  * Creates a cookie with the given name.
  * - The main cookie (`isChunk: false`) must use the default cookie encoding;
@@ -50,40 +79,31 @@ export function createChunkedCookie(
 ): WritableComputedRef<string | null> {
   const mainCookie = createCookie(name, false)
 
-  // Discover the chunks currently present
+  // Chunks can be created outside of the component setup, the scope ensures they still get disposed with the component
+  const scope = effectScope()
   const chunkCookies = shallowReactive<Ref<string | null | undefined>[]>([])
-  while (true) {
-    const chunkCookie = createCookie(getChunkCookieName(name, chunkCookies.length), true)
-    if (!chunkCookie.value) {
-      break
-    }
-    chunkCookies.push(chunkCookie)
-  }
 
-  function readChunks(): string | null {
-    const parts: string[] = []
-    for (const chunkCookie of chunkCookies) {
+  /** Picks up existing chunks which are not tracked yet */
+  function discoverChunks() {
+    while (true) {
+      const chunkScope = scope.run(() => effectScope())!
+      const chunkCookie = chunkScope.run(() => createCookie(getChunkCookieName(name, chunkCookies.length), true))!
       if (!chunkCookie.value) {
+        chunkScope.stop()
         break
       }
-      parts.push(chunkCookie.value)
-    }
-    if (parts.length === 0) {
-      return null
-    }
-
-    try {
-      return decodeURIComponent(parts.join(''))
-    }
-    catch {
-      // Chunks are malformed (e.g. one of them is missing)
-      return null
+      chunkCookies.push(chunkCookie)
     }
   }
+  discoverChunks()
 
   function writeChunks(chunks: string[]) {
+    // Another tab may have stored more chunks since, they need to be overwritten or removed
+    discoverChunks()
+
     while (chunkCookies.length < chunks.length) {
-      chunkCookies.push(createCookie(getChunkCookieName(name, chunkCookies.length), true))
+      const index = chunkCookies.length
+      chunkCookies.push(scope.run(() => createCookie(getChunkCookieName(name, index), true))!)
     }
     chunkCookies.forEach((chunkCookie, index) => {
       chunkCookie.value = chunks[index] ?? null
@@ -92,7 +112,7 @@ export function createChunkedCookie(
 
   return computed({
     get() {
-      return mainCookie.value ?? readChunks()
+      return mainCookie.value ?? joinChunks(index => chunkCookies[index]?.value)
     },
     set(value) {
       const encoded = value === null || value === undefined ? null : encodeURIComponent(value)

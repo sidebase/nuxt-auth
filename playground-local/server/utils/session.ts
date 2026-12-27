@@ -17,10 +17,12 @@ const SECRET = new TextEncoder().encode('dummy')
 const ACCESS_TOKEN_TTL = 30
 
 /**
- * Users whose username starts with this prefix receive access tokens larger than a single cookie can hold.
+ * Users whose username starts with these prefixes receive access tokens larger than a single cookie can hold,
+ * either always or only after a refresh.
  * Used for E2E testing of chunked token cookies.
  */
 const LONG_TOKEN_USERNAME_PREFIX = 'long-token'
+const GROWING_TOKEN_USERNAME_PREFIX = 'growing-token'
 
 export const userSchema = z.object({
   username: z.string().min(1),
@@ -74,9 +76,8 @@ interface UserTokens {
  */
 export async function createUserTokens(user: User): Promise<UserTokens> {
   const tokenData: JWTPayload = { ...user, scope: ['test', 'user'] }
-  const accessTokenData: JWTPayload = user.username.startsWith(LONG_TOKEN_USERNAME_PREFIX)
-    // Emulate a JWT with a lot of claims (e.g. permissions), producing a token above 4KB
-    ? { ...tokenData, permissions: Array.from({ length: 200 }, (_, i) => `permission:${i}`) }
+  const accessTokenData = user.username.startsWith(LONG_TOKEN_USERNAME_PREFIX)
+    ? withManyClaims(tokenData)
     : tokenData
   const accessToken = await createSignedJwt(accessTokenData, ACCESS_TOKEN_TTL)
   const refreshToken = await createSignedJwt(tokenData, /* 1 day */ 60 * 60 * 24)
@@ -163,7 +164,10 @@ export async function refreshUserAccessToken(tokensByUser: TokensByUser, refresh
     return
   }
 
-  const accessToken = await createSignedJwt({ ...user.data, scope: ['test', 'user'] }, /* 5 minutes */ 60 * 5)
+  const tokenData: JWTPayload = { ...user.data, scope: ['test', 'user'] }
+  const isLongToken = [LONG_TOKEN_USERNAME_PREFIX, GROWING_TOKEN_USERNAME_PREFIX]
+    .some(prefix => user.data.username.startsWith(prefix))
+  const accessToken = await createSignedJwt(isLongToken ? withManyClaims(tokenData) : tokenData, /* 5 minutes */ 60 * 5)
   tokensByUser.refresh.set(refreshToken, accessToken)
   tokensByUser.access.set(accessToken, refreshToken)
 
@@ -177,6 +181,11 @@ export function extractTokenFromAuthorizationHeader(authorizationHeader: string)
   return authorizationHeader.startsWith('Bearer ')
     ? authorizationHeader.slice(7)
     : authorizationHeader
+}
+
+/** Emulates a JWT with a lot of claims (e.g. permissions), producing a token above 4KB */
+function withManyClaims(payload: JWTPayload): JWTPayload {
+  return { ...payload, permissions: Array.from({ length: 200 }, (_, i) => `permission:${i}`) }
 }
 
 function createSignedJwt(payload: JWTPayload, ttlInSeconds: number): Promise<string> {

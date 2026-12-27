@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { ref } from 'vue'
+import { effectScope, onScopeDispose, ref } from 'vue'
 import type { Ref } from 'vue'
-import { COOKIE_CHUNK_SIZE, createChunkedCookie, splitIntoChunks } from '../src/runtime/composables/local/utils/chunkedCookie'
+import { COOKIE_CHUNK_SIZE, createChunkedCookie, readChunksFromCookieString, splitIntoChunks } from '../src/runtime/composables/local/utils/chunkedCookie'
 
 const NAME = 'auth.token'
 const CHUNK_SIZE = 10
@@ -149,5 +149,65 @@ describe('createChunkedCookie', () => {
     const cookie = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
 
     expect(cookie.value).toBeNull()
+  })
+
+  // Tabs share the cookies, but are not aware of the chunks other tabs create
+  it('removes chunks created by another tab when cleared', () => {
+    const { jar, createCookie } = createJar({ [NAME]: 'short' })
+    const tabA = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
+    const tabB = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
+
+    tabB.value = 'x'.repeat(CHUNK_SIZE * 2)
+    tabA.value = null
+
+    expect(jar.size).toBe(0)
+  })
+
+  it('removes additional chunks created by another tab when writing fewer chunks', () => {
+    const { createCookie } = createJar({ [`${NAME}.0`]: 'first-', [`${NAME}.1`]: 'second' })
+    const tabA = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
+    const tabB = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
+
+    tabB.value = 'x'.repeat(CHUNK_SIZE * 3)
+    const value = 'y'.repeat(CHUNK_SIZE * 2)
+    tabA.value = value
+
+    // What gets read after a page reload
+    expect(createChunkedCookie(NAME, createCookie, CHUNK_SIZE).value).toBe(value)
+  })
+
+  it('disposes chunks created after the setup together with the owning scope', () => {
+    const { createCookie } = createJar()
+    const active = new Set<symbol>()
+    const scope = effectScope()
+    const cookie = scope.run(() => createChunkedCookie(NAME, (name) => {
+      const id = Symbol(name)
+      active.add(id)
+      onScopeDispose(() => active.delete(id))
+      return createCookie(name)
+    }, CHUNK_SIZE))!
+
+    cookie.value = 'x'.repeat(CHUNK_SIZE * 2)
+    // The main cookie and two chunks, lookups of missing chunks are not kept
+    expect(active.size).toBe(3)
+
+    scope.stop()
+    expect(active.size).toBe(0)
+  })
+})
+
+describe('readChunksFromCookieString', () => {
+  it('joins the chunks in order and decodes the result', () => {
+    // The encoded character is split between the chunks
+    expect(readChunksFromCookieString(`other=1; ${NAME}.1=BC%20b; ${NAME}.0=a%C3%; ${NAME}.2=c`, NAME)).toBe('aü bc')
+  })
+
+  it('returns null when there are no chunks or the first one is missing', () => {
+    expect(readChunksFromCookieString('', NAME)).toBeNull()
+    expect(readChunksFromCookieString(`${NAME}=single; ${NAME}.1=second`, NAME)).toBeNull()
+  })
+
+  it('returns null for malformed chunks', () => {
+    expect(readChunksFromCookieString(`${NAME}.0=broken%E`, NAME)).toBeNull()
   })
 })

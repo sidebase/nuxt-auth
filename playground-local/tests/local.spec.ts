@@ -5,8 +5,10 @@ import { describe, expect, it } from 'vitest'
 const STATUS_AUTHENTICATED = 'authenticated'
 const STATUS_UNAUTHENTICATED = 'unauthenticated'
 
+type Page = Awaited<ReturnType<typeof createPage>>
+
 /** Returns the access token cookie, or its chunks, sorted by name */
-async function getTokenCookies(page: Awaited<ReturnType<typeof createPage>>) {
+async function getTokenCookies(page: Page) {
   const cookies = await page.context().cookies()
   return cookies
     .filter(cookie => cookie.name === 'auth.token' || cookie.name.startsWith('auth.token.'))
@@ -16,6 +18,27 @@ async function getTokenCookies(page: Awaited<ReturnType<typeof createPage>>) {
 const IS_REFRESH_ENABLED = process.env.NUXT_AUTH_REFRESH_ENABLED !== 'false'
 
 const AUTH_MIDDLEWARE_MODULE_RE = /\/runtime\/middleware\/sidebase-auth\.\w+$/
+
+/** Tabs share the cookies, but each tab has its own state */
+async function createTabOpener() {
+  // `createPage` opens an isolated context per page, tabs need to share the cookies
+  const context = await (await getBrowser()).newContext()
+  return async () => {
+    const tab = await context.newPage()
+    await tab.goto(url('/'))
+    await waitForHydration(tab, url('/'), 'hydration')
+    return tab
+  }
+}
+
+async function signIn(tab: Page, username: string) {
+  await tab.getByTestId('username').fill(username)
+  await tab.getByTestId('password').fill('hunter2')
+  const loginResponse = tab.waitForResponse(/\/api\/auth\/login/)
+  await tab.getByTestId('submit').click()
+  await loginResponse
+  await playwrightExpect(tab.getByTestId('status')).toHaveText(STATUS_AUTHENTICATED)
+}
 
 describe('local Provider', async () => {
   // Modules that statically import the auth middleware.
@@ -190,25 +213,16 @@ describe('local Provider', async () => {
     await playwrightExpect(status).toHaveText(STATUS_UNAUTHENTICATED)
   })
 
-  // Tabs share the cookies, but each tab has its own state
   // https://github.com/sidebase/nuxt-auth/issues/1102
-  it.skipIf(!IS_REFRESH_ENABLED)('refreshes with the tokens another tab has rotated', async () => {
-    // `createPage` opens an isolated context per page, tabs need to share the cookies
-    const context = await (await getBrowser()).newContext()
-    async function openTab() {
-      const tab = await context.newPage()
-      await tab.goto(url('/'))
-      await waitForHydration(tab, url('/'), 'hydration')
-      return tab
-    }
+  it.skipIf(!IS_REFRESH_ENABLED).each([
+    'multitab',
+    'long-token-multitab',
+    'growing-token-multitab'
+  ])('refreshes with the tokens another tab has rotated (%s)', async (username) => {
+    const openTab = await createTabOpener()
 
     const tabA = await openTab()
-    await tabA.getByTestId('username').fill('multitab')
-    await tabA.getByTestId('password').fill('hunter2')
-    const loginResponse = tabA.waitForResponse(/\/api\/auth\/login/)
-    await tabA.getByTestId('submit').click()
-    await loginResponse
-    await playwrightExpect(tabA.getByTestId('status')).toHaveText(STATUS_AUTHENTICATED)
+    await signIn(tabA, username)
 
     const tabB = await openTab()
     await playwrightExpect(tabB.getByTestId('status')).toHaveText(STATUS_AUTHENTICATED)
@@ -220,6 +234,36 @@ describe('local Provider', async () => {
     const refreshResponseA = tabA.waitForResponse(/\/api\/auth\/refresh/)
     await tabA.getByTestId('refresh').click()
     expect((await refreshResponseA).status()).toBe(200)
+    await playwrightExpect(tabA.getByTestId('status')).toHaveText(STATUS_AUTHENTICATED)
+  })
+
+  it.skipIf(!IS_REFRESH_ENABLED)('removes token chunks stored by another tab on sign out', async () => {
+    const openTab = await createTabOpener()
+
+    // This tab only knows about the single cookie
+    const tabA = await openTab()
+    await signIn(tabA, 'growing-token-signout')
+    expect((await getTokenCookies(tabA)).map(cookie => cookie.name)).toEqual(['auth.token'])
+
+    // Opening another tab refreshes the token on the server, it does not fit into a single cookie anymore
+    const tabB = await openTab()
+    await playwrightExpect(tabB.getByTestId('status')).toHaveText(STATUS_AUTHENTICATED)
+    expect((await getTokenCookies(tabB)).map(cookie => cookie.name)).toEqual(['auth.token.0', 'auth.token.1'])
+
+    await tabA.getByTestId('signout').click()
+    await playwrightExpect(tabA.getByTestId('status')).toHaveText(STATUS_UNAUTHENTICATED)
+    await playwrightExpect.poll(() => getTokenCookies(tabA)).toEqual([])
+  })
+
+  it.each(['idle-tab', 'long-token-idle-tab'])('picks up a sign in from another tab (%s)', async (username) => {
+    const openTab = await createTabOpener()
+    const tabA = await openTab()
+    const tabB = await openTab()
+
+    await signIn(tabB, username)
+
+    await playwrightExpect(tabA.getByTestId('status')).toHaveText(STATUS_UNAUTHENTICATED)
+    await tabA.getByTestId('refresh-required-true').click()
     await playwrightExpect(tabA.getByTestId('status')).toHaveText(STATUS_AUTHENTICATED)
   })
 })
