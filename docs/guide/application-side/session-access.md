@@ -341,3 +341,35 @@ const { setToken } = useAuthState()
 // ...setToken('...')
 await getSession()
 ```
+
+## Error handling
+
+`signIn` and `signOut` send a request to your authentication endpoint, and it can fail, for example when the connection drops, a proxy answers with an error page or the server is unavailable. When this happens the call rejects and the user stays on the current page.
+
+In most cases the error you receive is the original `FetchError` from [`ofetch`](https://github.com/unjs/ofetch#%EF%B8%8F-handling-errors), with its `statusCode` and `data` intact. NuxtAuth adds two errors of its own. Both are auto-imported, so you can check for them using `instanceof`:
+
+- `NuxtAuthUnexpectedResponseError` <Badge type="warning">authjs only</Badge> - the endpoint answered successfully, but the response did not contain the redirect URL that NuxtAuth expects.
+- `NuxtAuthFetchConfigurationError` - the request would recurse to itself. This usually means that your [`baseURL`](/guide/application-side/configuration#baseurl) is misconfigured.
+
+With the **`local`** provider, a declined sign-in (e.g. wrong credentials) arrives as a `FetchError`, because your backend answers with a non-2xx status. `signOut` clears the session before sending its request, so **the user is signed out in the browser** even if it fails.
+
+With the **`authjs`** provider, a declined sign-in is not treated as a failure and `signIn` resolves normally. The reason is available in the `error` property of the result when you pass `redirect: false`, or in the `?error=` query parameter of the page the user is redirected to. **A failed `signOut` leaves the user signed in.**
+
+Here's how you can handle the errors:
+
+```ts
+const { signOut } = useAuth()
+
+async function handleSignOut() {
+  try {
+    await signOut({ callbackUrl: '/' })
+  }
+  catch (error) {
+    if (error instanceof NuxtAuthUnexpectedResponseError) {
+      // The endpoint answered, but not in the way NuxtAuth expected
+    }
+
+    // The user is still signed in, show an error and allow them to retry
+  }
+}
+```

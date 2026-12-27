@@ -1,7 +1,6 @@
 import { getHeader } from 'h3'
-import authMiddleware from './middleware/sidebase-auth'
 import { getNitroRouteRules } from './utils/kit'
-import { FetchConfigurationError } from './utils/fetch'
+import { NuxtAuthFetchConfigurationError } from './utils/error'
 import { resolveApiBaseURL } from './utils/url'
 import { _refreshHandler, addRouteMiddleware, defineNuxtPlugin, useAuth, useAuthState, useRuntimeConfig } from '#imports'
 
@@ -53,7 +52,7 @@ export default defineNuxtPlugin(async (nuxtApp) => {
     }
     catch (e) {
       // Do not throw the configuration error as it can lead to infinite recursion
-      if (!(e instanceof FetchConfigurationError)) {
+      if (!(e instanceof NuxtAuthFetchConfigurationError)) {
         throw e
       }
     }
@@ -84,6 +83,7 @@ export default defineNuxtPlugin(async (nuxtApp) => {
     globalAppMiddleware === true
     || (typeof globalAppMiddleware === 'object' && globalAppMiddleware.isEnabled)
   ) {
+    const { default: authMiddleware } = await import('./middleware/sidebase-auth')
     addRouteMiddleware('auth', authMiddleware, {
       global: true
     })

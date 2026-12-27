@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import { useAuth } from '#imports'
 
-const { signIn, token, refreshToken, data, status, lastRefreshedAt, signOut, getSession } = useAuth()
+const { signIn, token, refreshToken, data, status, lastRefreshedAt, signOut, getSession, refresh } = useAuth()
 
 const username = ref('smith')
 const password = ref('hunter2')
@@ -39,6 +39,10 @@ const password = ref('hunter2')
     <br>
     <button data-testid="refresh-required-true" @click="getSession({ required: true, callbackUrl: '/' })">
       refresh session (required: true)
+    </button>
+    <br>
+    <button data-testid="refresh" @click="refresh()">
+      refresh tokens
     </button>
     <br>
     <NuxtLink to="/login">

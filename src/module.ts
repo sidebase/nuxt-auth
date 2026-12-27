@@ -168,7 +168,12 @@ export default defineNuxtModule<ModuleOptions>({
         from: resolve(
           `./runtime/composables/${options.provider.type}/useAuthState`
         )
-      }
+      },
+      // Auto-import error classes so that users can match them with `instanceof`
+      ...['NuxtAuthUnexpectedResponseError', 'NuxtAuthFetchConfigurationError'].map(name => ({
+        name,
+        from: resolve('./runtime/utils/error')
+      }))
     ])
 
     // 5. Create virtual imports for server-side

@@ -12,13 +12,13 @@
     "test:types": "nuxi prepare && vitest run --config vitest.types.config.ts"
   },
   "devDependencies": {
-    "@nuxt/test-utils": "^4.3.2",
-    "@playwright/test": "^1.63.0",
-    "@types/node": "^26.6.2",
-    "@vue/test-utils": "^2.5.1",
-    "nuxt": "^4.5.2",
+    "@nuxt/test-utils": "^4.5.0",
+    "@playwright/test": "^1.66.0",
+    "@types/node": "^26.6.12",
+    "@vue/test-utils": "^2.6.0",
+    "nuxt": "^4.7.1",
     "typescript": "^6.0.3",
-    "vitest": "^4.1.11",
-    "vue-tsc": "^3.3.11"
+    "vitest": "^5.1.2",
+    "vue-tsc": "^3.4.1"
   }
 }

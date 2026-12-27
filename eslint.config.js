@@ -36,6 +36,7 @@ export default antfu({
     'style/comma-dangle': 'off',
     'curly': ['error', 'all'],
     'node/prefer-global/process': ['error', 'always'],
-    'perfectionist/sort-imports': ['off']
+    'perfectionist/sort-imports': ['off'],
+    'antfu/reasonable-newline': ['off'],
   },
 })
