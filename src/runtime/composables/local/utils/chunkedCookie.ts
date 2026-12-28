@@ -47,7 +47,10 @@ function getChunkIndices(cookies: RawCookies, name: string): number[] {
     .map(key => Number(key.slice(prefix.length)))
 }
 
-/** Reads a value stored across chunks. Returns `null` if there are no chunks or some of them are missing or malformed */
+/**
+ * Reads a value stored across chunks. Returns `null` if there are no chunks, there is a gap or the value is malformed.
+ * A missing last chunk cannot be detected.
+ */
 export function readChunks(cookies: RawCookies, name: string): string | null {
   const { length } = getChunkIndices(cookies, name)
   const chunks = Array.from({ length }, (_, index) => cookies[`${name}.${index}`])
