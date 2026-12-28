@@ -4,8 +4,11 @@ import type { CommonUseAuthStateReturn } from '../../types'
 import { makeCommonAuthState } from '../commonAuthState'
 import { useTypedBackendConfig } from '../../helpers'
 import { formatToken } from './utils/token'
+import { createChunkedCookie } from './utils/chunkedCookie'
+import { createCookieJar } from './utils/cookieJar'
+import type { CookieAttributes } from './utils/cookieJar'
 import type { CookieRef } from '#app'
-import { onMounted, useCookie, useRuntimeConfig, useState } from '#imports'
+import { onMounted, useCookie, useRequestEvent, useRuntimeConfig, useState } from '#imports'
 // @ts-expect-error - #auth not defined
 import type { SessionData } from '#auth'
 
@@ -32,10 +35,17 @@ export function useAuthState(): UseAuthStateReturn {
   const commonAuthState = makeCommonAuthState<SessionData>()
 
   const instance = getCurrentInstance()
+  const cookieJar = createCookieJar(useRequestEvent())
+
+  /** Browsers silently drop cookies above ~4KB, so long tokens get split across several cookies */
+  function useTokenCookie(name: string, options: CookieAttributes) {
+    const attributes = { path: '/', ...options }
+    const mainCookie = useCookie<string | null>(name, { default: () => null, ...attributes })
+    return createChunkedCookie(name, mainCookie, cookieJar, attributes)
+  }
 
   // Re-construct state from cookie, also setup a cross-component sync via a useState hack, see https://github.com/nuxt/nuxt/issues/13020#issuecomment-1397282717
-  const _rawTokenCookie = useCookie<string | null>(config.token.cookieName, {
-    default: () => null,
+  const _rawTokenCookie = useTokenCookie(config.token.cookieName, {
     domain: config.token.cookieDomain,
     maxAge: config.token.maxAgeInSeconds,
     sameSite: config.token.sameSiteAttribute,
@@ -67,8 +77,7 @@ export function useAuthState(): UseAuthStateReturn {
   // Handle refresh token, for when refresh logic is enabled
   const rawRefreshToken = useState<string | null>('auth:raw-refresh-token', () => null)
   if (config.refresh.isEnabled) {
-    const _rawRefreshTokenCookie = useCookie<string | null>(config.refresh.token.cookieName, {
-      default: () => null,
+    const _rawRefreshTokenCookie = useTokenCookie(config.refresh.token.cookieName, {
       domain: config.refresh.token.cookieDomain,
       maxAge: config.refresh.token.maxAgeInSeconds,
       sameSite: config.refresh.token.sameSiteAttribute,

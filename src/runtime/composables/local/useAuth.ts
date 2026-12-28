@@ -8,6 +8,8 @@ import { getRequestURLWN } from '../common/getRequestURL'
 import { ERROR_PREFIX } from '../../utils/logger'
 import { determineCallbackUrl } from '../../utils/callbackUrl'
 import { formatToken } from './utils/token'
+import { readChunks } from './utils/chunkedCookie'
+import { browserCookieJar } from './utils/cookieJar'
 import { useAuthState } from './useAuthState'
 // @ts-expect-error - #auth not defined
 import type { SessionData } from '#auth'
@@ -315,7 +317,8 @@ function readBrowserCookie(name: string): string | null {
   }
   const value = parse(document.cookie, { filter: key => key === name })[name]
   if (value === undefined) {
-    return null
+    // Long tokens are split across several cookies
+    return readChunks(browserCookieJar.read(), name)
   }
   try {
     // `useCookie` stores strings that look like JSON (e.g. `123`) wrapped in quotes

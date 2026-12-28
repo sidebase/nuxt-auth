@@ -16,6 +16,16 @@ const SECRET = new TextEncoder().encode('dummy')
 /** 30 seconds */
 const ACCESS_TOKEN_TTL = 30
 
+/**
+ * Users whose username starts with these prefixes receive access tokens larger than a single cookie can hold,
+ * either always or only after a refresh.
+ * Used for E2E testing of chunked token cookies.
+ */
+const LONG_TOKEN_USERNAME_PREFIX = 'long-token'
+const GROWING_TOKEN_USERNAME_PREFIX = 'growing-token'
+/** Same as above, but for refresh tokens */
+const LONG_REFRESH_TOKEN_USERNAME_PREFIX = 'long-refresh-token'
+
 export const userSchema = z.object({
   username: z.string().min(1),
   name: z.string(),
@@ -68,8 +78,14 @@ interface UserTokens {
  */
 export async function createUserTokens(user: User): Promise<UserTokens> {
   const tokenData: JWTPayload = { ...user, scope: ['test', 'user'] }
-  const accessToken = await createSignedJwt(tokenData, ACCESS_TOKEN_TTL)
-  const refreshToken = await createSignedJwt(tokenData, /* 1 day */ 60 * 60 * 24)
+  const accessTokenData = user.username.startsWith(LONG_TOKEN_USERNAME_PREFIX)
+    ? withManyClaims(tokenData)
+    : tokenData
+  const accessToken = await createSignedJwt(accessTokenData, ACCESS_TOKEN_TTL)
+  const refreshTokenData = user.username.startsWith(LONG_REFRESH_TOKEN_USERNAME_PREFIX)
+    ? withManyClaims(tokenData)
+    : tokenData
+  const refreshToken = await createSignedJwt(refreshTokenData, /* 1 day */ 60 * 60 * 24)
 
   // Naive implementation - please implement properly yourself!
   const userTokens: TokensByUser = tokensByUserMap.get(user.username) ?? {
@@ -153,7 +169,10 @@ export async function refreshUserAccessToken(tokensByUser: TokensByUser, refresh
     return
   }
 
-  const accessToken = await createSignedJwt({ ...user.data, scope: ['test', 'user'] }, /* 5 minutes */ 60 * 5)
+  const tokenData: JWTPayload = { ...user.data, scope: ['test', 'user'] }
+  const isLongToken = [LONG_TOKEN_USERNAME_PREFIX, GROWING_TOKEN_USERNAME_PREFIX]
+    .some(prefix => user.data.username.startsWith(prefix))
+  const accessToken = await createSignedJwt(isLongToken ? withManyClaims(tokenData) : tokenData, /* 5 minutes */ 60 * 5)
   tokensByUser.refresh.set(refreshToken, accessToken)
   tokensByUser.access.set(accessToken, refreshToken)
 
@@ -169,11 +188,18 @@ export function extractTokenFromAuthorizationHeader(authorizationHeader: string)
     : authorizationHeader
 }
 
+/** Emulates a JWT with a lot of claims (e.g. permissions), producing a token above 4KB */
+function withManyClaims(payload: JWTPayload): JWTPayload {
+  return { ...payload, permissions: Array.from({ length: 200 }, (_, i) => `permission:${i}`) }
+}
+
 function createSignedJwt(payload: JWTPayload, ttlInSeconds: number): Promise<string> {
   const unixTimestampNow = Math.floor(Date.now() / 1000)
 
   return new SignJWT(payload)
     .setProtectedHeader({ alg: 'HS256' })
     .setExpirationTime(unixTimestampNow + ttlInSeconds)
+    // Tokens issued within the same second should still differ
+    .setJti(crypto.randomUUID())
     .sign(SECRET)
 }
