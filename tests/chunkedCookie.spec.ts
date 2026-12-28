@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { customRef } from 'vue'
+import { customRef, ref } from 'vue'
 import { createChunkedCookie, getMaxValueLength, readChunks } from '../src/runtime/composables/local/utils/chunkedCookie'
 import type { CookieJar } from '../src/runtime/composables/local/utils/cookieJar'
 
 const NAME = 'auth.token'
 const ATTRIBUTES = { path: '/', maxAge: 1800, sameSite: 'lax' } as const
+/** Reserves space for the quotes `useCookie` may add (`%22`) */
+const MAX_MAIN_LENGTH = getMaxValueLength(NAME, ATTRIBUTES) - 6
 const CHUNK_LENGTH = getMaxValueLength(`${NAME}.00`, ATTRIBUTES)
 
 /** Cookies shared between tabs. Remembers which cookies were written */
@@ -54,7 +56,7 @@ describe('createChunkedCookie', () => {
   it('stores values that fit in a single cookie', () => {
     const storage = createJar()
     const cookie = openTab(storage)
-    const longestValue = 'x'.repeat(getMaxValueLength(NAME, ATTRIBUTES))
+    const longestValue = 'x'.repeat(MAX_MAIN_LENGTH)
 
     cookie.value = longestValue
 
@@ -124,12 +126,47 @@ describe('createChunkedCookie', () => {
     expect(storage.written).toEqual([`${NAME}.0`, `${NAME}.1`])
   })
 
-  it('removes leftover chunks when there are gaps', () => {
-    const storage = createJar({ [`${NAME}.1`]: 'b', [`${NAME}.12`]: 'c', [`${NAME}.other`]: 'kept', [`${NAME}s.0`]: 'kept' })
+  it('does not write chunks again when the value is stored already', () => {
+    const storage = createJar()
+    const cookies = [openTab(storage), openTab(storage), openTab(storage)]
 
-    openTab(storage).value = null
+    cookies.forEach((cookie) => {
+      cookie.value = long(2)
+    })
 
-    expect([...storage.cookies.keys()]).toEqual([`${NAME}.other`, `${NAME}s.0`])
+    expect(storage.written).toEqual([`${NAME}.0`, `${NAME}.1`])
+  })
+
+  it('splits strings that `useCookie` would escape as JSON', () => {
+    const storage = createJar()
+    // Fits when only URI-encoded, but not with the additional escaping
+    const value = JSON.stringify(Array.from({ length: 370 }).fill('a'))
+    expect(encodeURIComponent(value).length).toBeLessThan(MAX_MAIN_LENGTH)
+
+    openTab(storage).value = value
+
+    expect(storage.cookies.has(NAME)).toBe(false)
+    expect(openTab(storage).value).toBe(value)
+  })
+
+  it('throws when the cookie name leaves no space for the value', () => {
+    const { jar } = createJar()
+    const cookie = createChunkedCookie('n'.repeat(4093), ref(null), jar, ATTRIBUTES)
+
+    expect(() => {
+      cookie.value = 'token'
+    }).toThrow('too long')
+  })
+
+  it('removes incomplete chunks, but no other cookies', () => {
+    const otherCookies = { [`${NAME}.other`]: 'kept', [`${NAME}.01`]: 'kept', [`${NAME}s.0`]: 'kept' }
+    const storage = createJar({ ...otherCookies, [`${NAME}.0`]: 'a', [`${NAME}.2`]: 'b', [`${NAME}.12`]: 'c' })
+
+    expect(openTab(storage).value).toBeNull()
+    expect(Object.fromEntries(storage.cookies)).toEqual(otherCookies)
+
+    openTab(storage).value = long(2)
+    expect(openTab(storage).value).toBe(long(2))
   })
 
   // Tabs share the cookies, but do not know what other tabs have stored

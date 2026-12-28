@@ -346,27 +346,72 @@ describe('local Provider', async () => {
     const response = await fetch(url(`/server-sign-in?username=${username}`))
     expect(response.status).toBe(200)
 
-    const cookieNames = response.headers.getSetCookie().map(cookie => cookie.split('=')[0]!)
-    expect(cookieNames.filter(name => name.startsWith('auth.token')).toSorted()).toEqual(expectedCookies)
+    const cookies = response.headers.getSetCookie()
+      .map(cookie => cookie.split(';')[0]!.split('='))
+      .filter(([name]) => name!.startsWith('auth.token'))
+      .toSorted(([a], [b]) => a!.localeCompare(b!))
+    expect(cookies.map(([name]) => name)).toEqual(expectedCookies)
+
+    const token = decodeURIComponent(cookies.map(cookie => cookie[1]).join(''))
+    const session = await fetch(url('/api/auth/user'), { headers: { Authorization: `Bearer ${token}` } })
+    expect(session.status).toBe(200)
   })
 
-  it('does not accumulate cookie listeners when navigating with a long token', async () => {
+  it('keeps a token that was replaced and restored on the server', async () => {
+    const loginResponse = await fetch(url('/api/auth/login'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'server-token-restore', password: 'hunter2' })
+    })
+    const { token: { accessToken } } = await loginResponse.json()
+
+    const response = await fetch(url('/server-token-restore'), { headers: { cookie: `auth.token=${accessToken}` } })
+    expect(response.status).toBe(200)
+
+    const setCookies = response.headers.getSetCookie()
+    expect(setCookies.filter(cookie => cookie.startsWith('auth.token='))).toEqual([])
+    // Chunks that were written in between should not be sent
+    expect(setCookies.filter(cookie => cookie.includes('xxx'))).toEqual([])
+  })
+
+  it('removes incomplete token chunks', async () => {
+    const page = await (await createTabOpener())()
+    await page.context().addCookies(['auth.token.0', 'auth.token.2'].map(name => ({ name, value: 'a', url: url('/') })))
+
+    await page.reload()
+    await playwrightExpect(page.getByTestId('status')).toHaveText(STATUS_UNAUTHENTICATED)
+    await playwrightExpect.poll(() => getTokenCookieNames(page)).toEqual([])
+  })
+
+  it.each(['token-navigation', 'long-token-navigation'])('does not accumulate cookie listeners and writes when navigating (%s)', async (username) => {
     const openTab = await createTabOpener(() => {
+      const usage = { listeners: 0, reads: 0, writes: 0 }
+      ;(window as any).cookieUsage = usage
+
       const { cookieStore } = window as any
-      const listeners = new Set()
       const { addEventListener, removeEventListener } = cookieStore
-      cookieStore.addEventListener = (type: string, listener: unknown) => {
-        listeners.add(listener)
-        addEventListener.call(cookieStore, type, listener)
+      cookieStore.addEventListener = (...args: unknown[]) => {
+        usage.listeners++
+        addEventListener.apply(cookieStore, args)
       }
-      cookieStore.removeEventListener = (type: string, listener: unknown) => {
-        listeners.delete(listener)
-        removeEventListener.call(cookieStore, type, listener)
+      cookieStore.removeEventListener = (...args: unknown[]) => {
+        usage.listeners--
+        removeEventListener.apply(cookieStore, args)
       }
-      ;(window as any).cookieListeners = listeners
+
+      const { get, set } = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie')!
+      Object.defineProperty(document, 'cookie', {
+        get() {
+          usage.reads++
+          return get!.call(document)
+        },
+        set(value) {
+          usage.writes++
+          set!.call(document, value)
+        }
+      })
     })
     const page = await openTab()
-    await signIn(page, 'long-token-listeners')
 
     async function navigate(to: string) {
       await page.evaluate(path => (window as any).useNuxtApp().$router.push(path), to)
@@ -375,12 +420,25 @@ describe('local Provider', async () => {
     async function visitProtectedPage() {
       await navigate('/protected/locally')
       await navigate('/')
-      return page.evaluate(() => (window as any).cookieListeners.size as number)
+    }
+    /** Changes the token by signing in again and returns how cookies were used for that */
+    async function measureSignIn() {
+      await page.evaluate(() => Object.assign((window as any).cookieUsage, { reads: 0, writes: 0 }))
+      const previousCookie = (await getTokenCookies(page)).at(-1)
+      await signIn(page, username)
+      await playwrightExpect.poll(async () => (await getTokenCookies(page)).at(-1)?.value).not.toBe(previousCookie?.value)
+      return page.evaluate(() => ({ ...(window as any).cookieUsage }))
     }
 
-    const initialCount = await visitProtectedPage()
-    expect(initialCount).toBeGreaterThan(0)
+    await signIn(page, username)
     await visitProtectedPage()
-    expect(await visitProtectedPage()).toBe(initialCount)
+    const before = await measureSignIn()
+    expect(before.listeners).toBeGreaterThan(0)
+    expect(before.writes).toBeGreaterThan(0)
+
+    await visitProtectedPage()
+    await visitProtectedPage()
+    await visitProtectedPage()
+    expect(await measureSignIn()).toEqual(before)
   })
 })

@@ -1,6 +1,7 @@
 import { serialize } from 'cookie-es'
 import { customRef } from 'vue'
 import type { Ref } from 'vue'
+import { ERROR_PREFIX } from '../../../utils/logger'
 import type { CookieAttributes, CookieJar, RawCookies } from './cookieJar'
 
 /**
@@ -15,6 +16,9 @@ export function getMaxValueLength(name: string, attributes: CookieAttributes): n
 }
 
 function splitIntoChunks(value: string, chunkLength: number): string[] {
+  if (chunkLength <= 0) {
+    throw new Error(`${ERROR_PREFIX} the name and attributes of the token cookie are too long`)
+  }
   const chunks: string[] = []
   for (let i = 0; i < value.length; i += chunkLength) {
     chunks.push(value.slice(i, i + chunkLength))
@@ -26,7 +30,7 @@ function splitIntoChunks(value: string, chunkLength: number): string[] {
 function getChunkIndices(cookies: RawCookies, name: string): number[] {
   const prefix = `${name}.`
   return Object.keys(cookies)
-    .filter(key => key.startsWith(prefix) && /^\d+$/.test(key.slice(prefix.length)))
+    .filter(key => key.startsWith(prefix) && cookies[key] !== undefined && /^(?:0|[1-9]\d*)$/.test(key.slice(prefix.length)))
     .map(key => Number(key.slice(prefix.length)))
 }
 
@@ -62,31 +66,53 @@ export function createChunkedCookie(
   attributes: CookieAttributes
 ): Ref<string | null> {
   function getChunks(value: string | null): string[] {
-    const encoded = encodeURIComponent(value ?? '')
-    return encoded.length > getMaxValueLength(name, attributes)
+    if (value === null) {
+      return []
+    }
+    // `useCookie` wraps strings that look like JSON in quotes and escapes them, always consider that for simplicity
+    const mainLength = encodeURIComponent(JSON.stringify(value)).length
+    return mainLength > getMaxValueLength(name, attributes)
       // Reserve space for a two-digit index
-      ? splitIntoChunks(encoded, getMaxValueLength(`${name}.00`, attributes))
+      ? splitIntoChunks(encodeURIComponent(value), getMaxValueLength(`${name}.00`, attributes))
       : []
+  }
+
+  function removeChunks(cookies: RawCookies, startIndex: number) {
+    getChunkIndices(cookies, name)
+      .filter(index => index >= startIndex)
+      .forEach(index => jar.write(`${name}.${index}`, null, attributes))
+  }
+
+  // Clean up incomplete chunks, as no one would do it on sign-out when there is no token
+  const initialCookies = jar.read()
+  if (readChunks(initialCookies, name) === null) {
+    removeChunks(initialCookies, 0)
   }
 
   return customRef(() => ({
     get: () => mainCookie.value ?? readChunks(jar.read(), name),
     set(value) {
       const chunks = getChunks(value)
-      const mainValue = chunks.length > 0 ? null : value
       const storedCookies = jar.read()
 
-      mainCookie.value = mainValue
-      // `useCookie` does not write when its ref was empty already, but another tab may have stored a value since
-      if (mainValue === null && storedCookies[name] !== undefined) {
+      // `useCookie` does not write when its ref is empty already, but another tab may have stored a value since.
+      // On the server there are no other tabs, and `useCookie` only writes the final value.
+      if (
+        !import.meta.server
+        && (value === null || chunks.length > 0)
+        && (mainCookie.value ?? null) === null
+        && storedCookies[name] !== undefined
+      ) {
         jar.write(name, null, attributes)
       }
+      mainCookie.value = chunks.length > 0 ? null : value
 
-      // Write all chunks even when only some have changed, otherwise they would expire at different times
-      chunks.forEach((chunk, index) => jar.write(`${name}.${index}`, chunk, attributes))
-      getChunkIndices(storedCookies, name)
-        .filter(index => index >= chunks.length)
-        .forEach(index => jar.write(`${name}.${index}`, null, attributes))
+      // Write all chunks even when only some have changed, otherwise they would expire at different times.
+      // Nothing to do when the same value is stored already, e.g. by another `useAuthState` call.
+      if (chunks.length > 0 && readChunks(storedCookies, name) !== value) {
+        chunks.forEach((chunk, index) => jar.write(`${name}.${index}`, chunk, attributes))
+      }
+      removeChunks(storedCookies, chunks.length)
     }
   }))
 }
