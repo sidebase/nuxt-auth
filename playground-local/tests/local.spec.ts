@@ -8,10 +8,10 @@ const STATUS_UNAUTHENTICATED = 'unauthenticated'
 type Page = Awaited<ReturnType<typeof createPage>>
 
 /** Returns the access token cookie, or its chunks, sorted by name */
-async function getTokenCookies(page: Page) {
+async function getTokenCookies(page: Page, cookieName = 'auth.token') {
   const cookies = await page.context().cookies()
   return cookies
-    .filter(cookie => cookie.name === 'auth.token' || cookie.name.startsWith('auth.token.'))
+    .filter(cookie => cookie.name === cookieName || cookie.name.startsWith(`${cookieName}.`))
     .toSorted((a, b) => a.name.localeCompare(b.name))
 }
 
@@ -19,10 +19,20 @@ const IS_REFRESH_ENABLED = process.env.NUXT_AUTH_REFRESH_ENABLED !== 'false'
 
 const AUTH_MIDDLEWARE_MODULE_RE = /\/runtime\/middleware\/sidebase-auth\.\w+$/
 
-/** Tabs share the cookies, but each tab has its own state */
-async function createTabOpener() {
+async function getTokenCookieNames(page: Page, cookieName?: string) {
+  return (await getTokenCookies(page, cookieName)).map(cookie => cookie.name)
+}
+
+/**
+ * Tabs share the cookies, but each tab has its own state
+ * @param initScript Runs in each tab before the scripts of the page
+ */
+async function createTabOpener(initScript?: () => void) {
   // `createPage` opens an isolated context per page, tabs need to share the cookies
   const context = await (await getBrowser()).newContext()
+  if (initScript) {
+    await context.addInitScript(initScript)
+  }
   return async () => {
     const tab = await context.newPage()
     await tab.goto(url('/'))
@@ -243,12 +253,12 @@ describe('local Provider', async () => {
     // This tab only knows about the single cookie
     const tabA = await openTab()
     await signIn(tabA, 'growing-token-signout')
-    expect((await getTokenCookies(tabA)).map(cookie => cookie.name)).toEqual(['auth.token'])
+    expect(await getTokenCookieNames(tabA)).toEqual(['auth.token'])
 
     // Opening another tab refreshes the token on the server, it does not fit into a single cookie anymore
     const tabB = await openTab()
     await playwrightExpect(tabB.getByTestId('status')).toHaveText(STATUS_AUTHENTICATED)
-    expect((await getTokenCookies(tabB)).map(cookie => cookie.name)).toEqual(['auth.token.0', 'auth.token.1'])
+    expect(await getTokenCookieNames(tabB)).toEqual(['auth.token.0', 'auth.token.1'])
 
     await tabA.getByTestId('signout').click()
     await playwrightExpect(tabA.getByTestId('status')).toHaveText(STATUS_UNAUTHENTICATED)
@@ -265,5 +275,112 @@ describe('local Provider', async () => {
     await playwrightExpect(tabA.getByTestId('status')).toHaveText(STATUS_UNAUTHENTICATED)
     await tabA.getByTestId('refresh-required-true').click()
     await playwrightExpect(tabA.getByTestId('status')).toHaveText(STATUS_AUTHENTICATED)
+  })
+
+  it.skipIf(!IS_REFRESH_ENABLED)('removes token chunks when the browser does not notify about cookie changes', async () => {
+    // `useCookie` falls back to `BroadcastChannel`, which does not report cookies set by the server
+    const openTab = await createTabOpener(() => {
+      Object.defineProperty(window, 'cookieStore', { value: undefined })
+    })
+
+    // This tab has stored chunks before, but does not have any at the moment
+    const tabA = await openTab()
+    await signIn(tabA, 'long-token-no-cookie-store')
+    await playwrightExpect.poll(() => getTokenCookieNames(tabA)).toEqual(['auth.token.0', 'auth.token.1'])
+    await signIn(tabA, 'growing-token-no-cookie-store')
+    await playwrightExpect.poll(() => getTokenCookieNames(tabA)).toEqual(['auth.token'])
+
+    const tabB = await openTab()
+    expect(await getTokenCookieNames(tabB)).toEqual(['auth.token.0', 'auth.token.1'])
+
+    await tabA.getByTestId('signout').click()
+    await playwrightExpect.poll(() => getTokenCookieNames(tabA)).toEqual([])
+  })
+
+  it.skipIf(!IS_REFRESH_ENABLED)('renews all chunks when a token is refreshed', async () => {
+    const page = await (await createTabOpener())()
+    await signIn(page, 'long-token-renew')
+
+    async function refresh() {
+      const [, lastChunk] = await getTokenCookies(page)
+      await page.getByTestId('refresh').click()
+      await playwrightExpect.poll(async () => (await getTokenCookies(page))[1]?.value).not.toBe(lastChunk?.value)
+    }
+
+    await refresh()
+    const before = await getTokenCookies(page)
+    await refresh()
+    const after = await getTokenCookies(page)
+    // The beginning of the token stays the same, it still needs to be written again to not expire earlier
+    expect(after[0]?.value).toBe(before[0]?.value)
+    expect(after.map((cookie, index) => cookie.expires > before[index]!.expires)).toEqual([true, true])
+
+    // Same when the token is refreshed on the server
+    const response = await page.reload()
+    const setCookies = (await response!.headersArray()).filter(header => header.name.toLowerCase() === 'set-cookie')
+    expect(setCookies.map(header => header.value.split('=')[0])).toEqual(['auth.token.0', 'auth.token.1'])
+  })
+
+  it.skipIf(!IS_REFRESH_ENABLED)('stores long refresh tokens across chunked cookies', async () => {
+    const page = await (await createTabOpener())()
+    await signIn(page, 'long-refresh-token')
+    expect(await getTokenCookieNames(page, 'auth.refresh-token')).toEqual(['auth.refresh-token.0', 'auth.refresh-token.1'])
+
+    // Refreshes on the server
+    await page.reload()
+    await playwrightExpect(page.getByTestId('status')).toHaveText(STATUS_AUTHENTICATED)
+    await waitForHydration(page, url('/'), 'hydration')
+
+    const refreshResponse = page.waitForResponse(/\/api\/auth\/refresh/)
+    await page.getByTestId('refresh').click()
+    expect((await refreshResponse).status()).toBe(200)
+
+    await page.getByTestId('signout').click()
+    await playwrightExpect.poll(() => getTokenCookieNames(page, 'auth.refresh-token')).toEqual([])
+  })
+
+  it.each([
+    ['server-sign-in', ['auth.token']],
+    ['long-token-server-sign-in', ['auth.token.0', 'auth.token.1']]
+  ])('stores the token when signing in on the server (%s)', async (username, expectedCookies) => {
+    const response = await fetch(url(`/server-sign-in?username=${username}`))
+    expect(response.status).toBe(200)
+
+    const cookieNames = response.headers.getSetCookie().map(cookie => cookie.split('=')[0]!)
+    expect(cookieNames.filter(name => name.startsWith('auth.token')).toSorted()).toEqual(expectedCookies)
+  })
+
+  it('does not accumulate cookie listeners when navigating with a long token', async () => {
+    const openTab = await createTabOpener(() => {
+      const { cookieStore } = window as any
+      const listeners = new Set()
+      const { addEventListener, removeEventListener } = cookieStore
+      cookieStore.addEventListener = (type: string, listener: unknown) => {
+        listeners.add(listener)
+        addEventListener.call(cookieStore, type, listener)
+      }
+      cookieStore.removeEventListener = (type: string, listener: unknown) => {
+        listeners.delete(listener)
+        removeEventListener.call(cookieStore, type, listener)
+      }
+      ;(window as any).cookieListeners = listeners
+    })
+    const page = await openTab()
+    await signIn(page, 'long-token-listeners')
+
+    async function navigate(to: string) {
+      await page.evaluate(path => (window as any).useNuxtApp().$router.push(path), to)
+      await page.waitForURL(url(to))
+    }
+    async function visitProtectedPage() {
+      await navigate('/protected/locally')
+      await navigate('/')
+      return page.evaluate(() => (window as any).cookieListeners.size as number)
+    }
+
+    const initialCount = await visitProtectedPage()
+    expect(initialCount).toBeGreaterThan(0)
+    await visitProtectedPage()
+    expect(await visitProtectedPage()).toBe(initialCount)
   })
 })

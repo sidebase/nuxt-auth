@@ -23,6 +23,8 @@ const ACCESS_TOKEN_TTL = 30
  */
 const LONG_TOKEN_USERNAME_PREFIX = 'long-token'
 const GROWING_TOKEN_USERNAME_PREFIX = 'growing-token'
+/** Same as above, but for refresh tokens */
+const LONG_REFRESH_TOKEN_USERNAME_PREFIX = 'long-refresh-token'
 
 export const userSchema = z.object({
   username: z.string().min(1),
@@ -80,7 +82,10 @@ export async function createUserTokens(user: User): Promise<UserTokens> {
     ? withManyClaims(tokenData)
     : tokenData
   const accessToken = await createSignedJwt(accessTokenData, ACCESS_TOKEN_TTL)
-  const refreshToken = await createSignedJwt(tokenData, /* 1 day */ 60 * 60 * 24)
+  const refreshTokenData = user.username.startsWith(LONG_REFRESH_TOKEN_USERNAME_PREFIX)
+    ? withManyClaims(tokenData)
+    : tokenData
+  const refreshToken = await createSignedJwt(refreshTokenData, /* 1 day */ 60 * 60 * 24)
 
   // Naive implementation - please implement properly yourself!
   const userTokens: TokensByUser = tokensByUserMap.get(user.username) ?? {
@@ -194,5 +199,7 @@ function createSignedJwt(payload: JWTPayload, ttlInSeconds: number): Promise<str
   return new SignJWT(payload)
     .setProtectedHeader({ alg: 'HS256' })
     .setExpirationTime(unixTimestampNow + ttlInSeconds)
+    // Tokens issued within the same second should still differ
+    .setJti(crypto.randomUUID())
     .sign(SECRET)
 }

@@ -4,9 +4,11 @@ import type { CommonUseAuthStateReturn } from '../../types'
 import { makeCommonAuthState } from '../commonAuthState'
 import { useTypedBackendConfig } from '../../helpers'
 import { formatToken } from './utils/token'
-import { createChunkedCookie, RAW_COOKIE_CODEC } from './utils/chunkedCookie'
-import type { CookieRef, CookieOptions as NuxtCookieOptions } from '#app'
-import { onMounted, tryUseNuxtApp, useCookie, useNuxtApp, useRuntimeConfig, useState } from '#imports'
+import { createChunkedCookie } from './utils/chunkedCookie'
+import { createCookieJar } from './utils/cookieJar'
+import type { CookieAttributes } from './utils/cookieJar'
+import type { CookieRef } from '#app'
+import { onMounted, useCookie, useRequestEvent, useRuntimeConfig, useState } from '#imports'
 // @ts-expect-error - #auth not defined
 import type { SessionData } from '#auth'
 
@@ -28,32 +30,18 @@ export interface UseAuthStateReturn extends CommonUseAuthStateReturn<SessionData
   }
 }
 
-type CookieOptions = Pick<NuxtCookieOptions, 'domain' | 'maxAge' | 'sameSite' | 'secure' | 'httpOnly'>
-
 export function useAuthState(): UseAuthStateReturn {
   const config = useTypedBackendConfig(useRuntimeConfig(), 'local')
   const commonAuthState = makeCommonAuthState<SessionData>()
 
   const instance = getCurrentInstance()
-  const nuxtApp = useNuxtApp()
+  const cookieJar = createCookieJar(useRequestEvent())
 
-  /**
-   * Long tokens do not fit into a single cookie (browsers silently drop cookies above ~4KB),
-   * so they get split across several cookies.
-   */
-  function useTokenCookie(name: string, options: CookieOptions) {
-    return createChunkedCookie(name, (cookieName, isChunk) => {
-      const createCookie = () => useCookie<string | null>(cookieName, {
-        default: () => null,
-        ...options,
-        ...(isChunk ? RAW_COOKIE_CODEC : {})
-      })
-
-      // Additional chunks may be needed when a token gets written, which can happen outside of the Nuxt context.
-      // Only restore the context when it is missing: nesting `runWithContext` would drop the outer context on the server.
-      // `runWithContext` returns synchronously for synchronous functions
-      return tryUseNuxtApp() ? createCookie() : nuxtApp.runWithContext(createCookie) as CookieRef<string | null>
-    })
+  /** Browsers silently drop cookies above ~4KB, so long tokens get split across several cookies */
+  function useTokenCookie(name: string, options: CookieAttributes) {
+    const attributes = { path: '/', ...options }
+    const mainCookie = useCookie<string | null>(name, { default: () => null, ...attributes })
+    return createChunkedCookie(name, mainCookie, cookieJar, attributes)
   }
 
   // Re-construct state from cookie, also setup a cross-component sync via a useState hack, see https://github.com/nuxt/nuxt/issues/13020#issuecomment-1397282717

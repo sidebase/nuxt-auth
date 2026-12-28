@@ -149,8 +149,11 @@ Refers to the name of the property when it is stored in a cookie.
 - **Default:** `'auth.token'`
 
 ::: tip Long tokens
-Browsers drop cookies larger than 4KB. When a token does not fit into a single cookie, NuxtAuth splits it across several cookies named `<cookieName>.0`, `<cookieName>.1`, and so on, like Auth.js does. The chunks contain the URI-encoded token.
-If you read the token cookie yourself (e.g. in a server route), join the chunks in order and decode the result with `decodeURIComponent`.
+Browsers drop cookies larger than 4KB. When a token does not fit into a single cookie, NuxtAuth splits it across several cookies named `<cookieName>.0`, `<cookieName>.1`, and so on, like Auth.js does.
+
+If you read the token cookie yourself (e.g. in a server route), join the **raw** values of the chunks in order and decode the result with `decodeURIComponent`. Note that helpers like `getCookie` from h3 already decode each value.
+
+Prefer short tokens where possible: servers and proxies limit the size of request headers as well (e.g. 16KB in total for Node.js by default).
 :::
 
 ### `headerName`

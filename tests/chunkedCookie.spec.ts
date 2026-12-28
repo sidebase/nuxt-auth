@@ -1,213 +1,193 @@
 import { describe, expect, it } from 'vitest'
-import { effectScope, onScopeDispose, ref } from 'vue'
-import type { Ref } from 'vue'
-import { COOKIE_CHUNK_SIZE, createChunkedCookie, readChunksFromCookieString, splitIntoChunks } from '../src/runtime/composables/local/utils/chunkedCookie'
+import { customRef } from 'vue'
+import { createChunkedCookie, getMaxValueLength, readChunks } from '../src/runtime/composables/local/utils/chunkedCookie'
+import type { CookieJar } from '../src/runtime/composables/local/utils/cookieJar'
 
 const NAME = 'auth.token'
-const CHUNK_SIZE = 10
+const ATTRIBUTES = { path: '/', maxAge: 1800, sameSite: 'lax' } as const
+const CHUNK_LENGTH = getMaxValueLength(`${NAME}.00`, ATTRIBUTES)
 
-/**
- * In-memory cookie jar, mimicking `useCookie`: one ref per name, `null` deletes the cookie.
- * Main cookie values are stored decoded, chunk values are stored raw.
- */
+/** Cookies shared between tabs. Remembers which cookies were written */
 function createJar(initial: Record<string, string> = {}) {
-  const jar = new Map<string, string>(Object.entries(initial))
-
-  function createCookie(name: string): Ref<string | null | undefined> {
-    const cookie = ref<string | null | undefined>(jar.get(name) ?? null)
-    return {
-      get value() {
-        return cookie.value
-      },
-      set value(value) {
-        cookie.value = value
-        if (value === null || value === undefined) {
-          jar.delete(name)
-        }
-        else {
-          jar.set(name, value)
-        }
+  const cookies = new Map(Object.entries(initial))
+  const written: string[] = []
+  const jar: CookieJar = {
+    read: () => Object.fromEntries(cookies),
+    write(name, value) {
+      written.push(name)
+      if (value === null) {
+        cookies.delete(name)
       }
-    } as Ref<string | null | undefined>
+      else {
+        cookies.set(name, value)
+      }
+    }
   }
-
-  return { jar, createCookie }
+  return { cookies, written, jar }
 }
 
-describe('splitIntoChunks', () => {
-  it('splits into chunks of the given size', () => {
-    expect(splitIntoChunks('abcdefg', 3)).toEqual(['abc', 'def', 'g'])
-    expect(splitIntoChunks('abc', 3)).toEqual(['abc'])
-    expect(splitIntoChunks('', 3)).toEqual([])
-  })
+/** Mimics `useCookie`: the value is read once, and is only written when the ref has changed */
+function openTab({ cookies, jar }: ReturnType<typeof createJar>) {
+  const stored = cookies.get(NAME)
+  let current: string | null | undefined = stored === undefined ? null : decodeURIComponent(stored)
+  const mainCookie = customRef<string | null | undefined>(() => ({
+    get: () => current,
+    set(value) {
+      if (value === current) {
+        return
+      }
+      current = value
+      if (value === null || value === undefined) {
+        cookies.delete(NAME)
+      }
+      else {
+        cookies.set(NAME, encodeURIComponent(value))
+      }
+    }
+  }))
+  return createChunkedCookie(NAME, mainCookie, jar, ATTRIBUTES)
+}
 
-  it('uses a chunk size that keeps each cookie within the 4096 bytes limit', () => {
-    expect(COOKIE_CHUNK_SIZE).toBeLessThan(4096)
-    expect(COOKIE_CHUNK_SIZE).toBeGreaterThan(3000)
-  })
-})
+const long = (chunks: number, char = 'x') => char.repeat(CHUNK_LENGTH * chunks)
 
 describe('createChunkedCookie', () => {
-  it('stores short values in a single cookie', () => {
-    const { jar, createCookie } = createJar()
-    const cookie = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
+  it('stores values that fit in a single cookie', () => {
+    const storage = createJar()
+    const cookie = openTab(storage)
+    const longestValue = 'x'.repeat(getMaxValueLength(NAME, ATTRIBUTES))
 
-    cookie.value = 'short'
+    cookie.value = longestValue
 
-    expect(Object.fromEntries(jar)).toEqual({ [NAME]: 'short' })
-    expect(cookie.value).toBe('short')
+    expect(Object.fromEntries(storage.cookies)).toEqual({ [NAME]: longestValue })
+    expect(storage.written).toEqual([])
+    expect(cookie.value).toBe(longestValue)
   })
 
-  it('splits long values across several cookies', () => {
-    const { jar, createCookie } = createJar()
-    const cookie = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
+  it('splits values that do not fit across several cookies', () => {
+    const storage = createJar()
+    const cookie = openTab(storage)
+    const value = 'x'.repeat(getMaxValueLength(NAME, ATTRIBUTES) + 1)
 
-    const value = 'a-value-which-is-too-long'
     cookie.value = value
 
-    expect(Object.fromEntries(jar)).toEqual({
-      [`${NAME}.0`]: 'a-value-wh',
-      [`${NAME}.1`]: 'ich-is-too',
-      [`${NAME}.2`]: '-long'
-    })
+    expect([...storage.cookies.keys()]).toEqual([`${NAME}.0`, `${NAME}.1`])
     expect(cookie.value).toBe(value)
+    expect(openTab(storage).value).toBe(value)
   })
 
-  it('chunks the URI-encoded value and decodes it when reading', () => {
-    const { jar, createCookie } = createJar()
-    const cookie = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
+  it('keeps every cookie within the browser limit', () => {
+    const attributes = { ...ATTRIBUTES, domain: 'some.long.subdomain.example.com', secure: true, httpOnly: true }
+    const serialized = '=; Max-Age=1800; Domain=some.long.subdomain.example.com; Path=/; HttpOnly; Secure; SameSite=Lax'
 
-    const value = 'ünïcödé and spaces'
+    expect(NAME.length + serialized.length + getMaxValueLength(NAME, attributes)).toBe(4093)
+  })
+
+  it('measures and splits the encoded value', () => {
+    const storage = createJar()
+    const cookie = openTab(storage)
+    // 6 characters per letter when encoded, chunk borders end up within encoded characters
+    const value = 'ü'.repeat(1000)
+
     cookie.value = value
 
-    expect(jar.has(NAME)).toBe(false)
-    expect([...jar.keys()]).toHaveLength(Math.ceil(encodeURIComponent(value).length / CHUNK_SIZE))
-    expect(cookie.value).toBe(value)
+    expect([...storage.cookies.keys()]).toEqual([`${NAME}.0`, `${NAME}.1`])
+    expect(openTab(storage).value).toBe(value)
   })
 
-  it('reads chunks that already exist (e.g. from the request)', () => {
-    const { createCookie } = createJar({
-      [`${NAME}.0`]: 'first-',
-      [`${NAME}.1`]: 'second-',
-      [`${NAME}.2`]: 'third'
-    })
-    const cookie = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
+  it('switches between single and chunked cookies', () => {
+    const storage = createJar({ [NAME]: 'short' })
+    const cookie = openTab(storage)
 
-    expect(cookie.value).toBe('first-second-third')
-  })
+    cookie.value = long(3)
+    expect([...storage.cookies.keys()]).toEqual([`${NAME}.0`, `${NAME}.1`, `${NAME}.2`])
 
-  it('reads an existing single cookie', () => {
-    const { createCookie } = createJar({ [NAME]: 'single' })
-    const cookie = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
-
-    expect(cookie.value).toBe('single')
-  })
-
-  it('removes stale chunks when the value shrinks', () => {
-    const { jar, createCookie } = createJar()
-    const cookie = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
-
-    cookie.value = 'x'.repeat(CHUNK_SIZE * 3)
-    expect(jar.size).toBe(3)
-
-    cookie.value = 'y'.repeat(CHUNK_SIZE + 1)
-    expect(Object.fromEntries(jar)).toEqual({
-      [`${NAME}.0`]: 'y'.repeat(CHUNK_SIZE),
-      [`${NAME}.1`]: 'y'
-    })
+    cookie.value = long(2, 'y')
+    expect([...storage.cookies.keys()]).toEqual([`${NAME}.0`, `${NAME}.1`])
+    expect(cookie.value).toBe(long(2, 'y'))
 
     cookie.value = 'short'
-    expect(Object.fromEntries(jar)).toEqual({ [NAME]: 'short' })
-  })
-
-  it('removes the single cookie when the value grows', () => {
-    const { jar, createCookie } = createJar({ [NAME]: 'short' })
-    const cookie = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
-
-    cookie.value = 'z'.repeat(CHUNK_SIZE * 2)
-
-    expect(jar.has(NAME)).toBe(false)
-    expect(jar.size).toBe(2)
-    expect(cookie.value).toBe('z'.repeat(CHUNK_SIZE * 2))
-  })
-
-  it('removes all cookies when cleared', () => {
-    const { jar, createCookie } = createJar({
-      [`${NAME}.0`]: 'first-',
-      [`${NAME}.1`]: 'second'
-    })
-    const cookie = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
+    expect(Object.fromEntries(storage.cookies)).toEqual({ [NAME]: 'short' })
 
     cookie.value = null
-
-    expect(jar.size).toBe(0)
+    expect(storage.cookies.size).toBe(0)
     expect(cookie.value).toBeNull()
   })
 
-  it('returns null for malformed chunks', () => {
-    const { createCookie } = createJar({ [`${NAME}.0`]: 'broken%E' })
-    const cookie = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
+  it('writes all chunks even when only the last one has changed', () => {
+    const storage = createJar()
+    const cookie = openTab(storage)
+    cookie.value = `${long(1)}first`
+    storage.written.length = 0
 
-    expect(cookie.value).toBeNull()
+    cookie.value = `${long(1)}second`
+
+    expect(storage.written).toEqual([`${NAME}.0`, `${NAME}.1`])
   })
 
-  // Tabs share the cookies, but are not aware of the chunks other tabs create
-  it('removes chunks created by another tab when cleared', () => {
-    const { jar, createCookie } = createJar({ [NAME]: 'short' })
-    const tabA = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
-    const tabB = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
+  it('removes leftover chunks when there are gaps', () => {
+    const storage = createJar({ [`${NAME}.1`]: 'b', [`${NAME}.12`]: 'c', [`${NAME}.other`]: 'kept', [`${NAME}s.0`]: 'kept' })
 
-    tabB.value = 'x'.repeat(CHUNK_SIZE * 2)
-    tabA.value = null
+    openTab(storage).value = null
 
-    expect(jar.size).toBe(0)
+    expect([...storage.cookies.keys()]).toEqual([`${NAME}.other`, `${NAME}s.0`])
   })
 
-  it('removes additional chunks created by another tab when writing fewer chunks', () => {
-    const { createCookie } = createJar({ [`${NAME}.0`]: 'first-', [`${NAME}.1`]: 'second' })
-    const tabA = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
-    const tabB = createChunkedCookie(NAME, createCookie, CHUNK_SIZE)
+  // Tabs share the cookies, but do not know what other tabs have stored
+  describe('with several tabs', () => {
+    it.each([
+      ['short', long(2)],
+      [long(2), long(3)],
+      [long(2), 'short'],
+      ['short', 'other']
+    ])('removes everything another tab has stored', (initialValue, otherTabValue) => {
+      const storage = createJar()
+      const tabA = openTab(storage)
+      tabA.value = initialValue
+      openTab(storage).value = otherTabValue
 
-    tabB.value = 'x'.repeat(CHUNK_SIZE * 3)
-    const value = 'y'.repeat(CHUNK_SIZE * 2)
-    tabA.value = value
+      tabA.value = null
 
-    // What gets read after a page reload
-    expect(createChunkedCookie(NAME, createCookie, CHUNK_SIZE).value).toBe(value)
-  })
+      expect(storage.cookies.size).toBe(0)
+    })
 
-  it('disposes chunks created after the setup together with the owning scope', () => {
-    const { createCookie } = createJar()
-    const active = new Set<symbol>()
-    const scope = effectScope()
-    const cookie = scope.run(() => createChunkedCookie(NAME, (name) => {
-      const id = Symbol(name)
-      active.add(id)
-      onScopeDispose(() => active.delete(id))
-      return createCookie(name)
-    }, CHUNK_SIZE))!
+    it('replaces everything another tab has stored', () => {
+      const storage = createJar()
+      const tabA = openTab(storage)
+      tabA.value = long(2)
 
-    cookie.value = 'x'.repeat(CHUNK_SIZE * 2)
-    // The main cookie and two chunks, lookups of missing chunks are not kept
-    expect(active.size).toBe(3)
+      openTab(storage).value = long(3)
+      tabA.value = long(2, 'y')
+      expect(openTab(storage).value).toBe(long(2, 'y'))
 
-    scope.stop()
-    expect(active.size).toBe(0)
+      openTab(storage).value = 'short'
+      tabA.value = long(2, 'z')
+      expect(openTab(storage).value).toBe(long(2, 'z'))
+    })
+
+    it('reads chunks another tab has stored', () => {
+      const storage = createJar()
+      const tabA = openTab(storage)
+      openTab(storage).value = long(2)
+
+      expect(tabA.value).toBe(long(2))
+    })
   })
 })
 
-describe('readChunksFromCookieString', () => {
-  it('joins the chunks in order and decodes the result', () => {
+describe('readChunks', () => {
+  it('joins the chunks by index and decodes the result', () => {
+    const cookies = Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`${NAME}.${10 - i}`, `${10 - i},`]))
+    expect(readChunks(cookies, NAME)).toBe('0,1,2,3,4,5,6,7,8,9,10,')
     // The encoded character is split between the chunks
-    expect(readChunksFromCookieString(`other=1; ${NAME}.1=BC%20b; ${NAME}.0=a%C3%; ${NAME}.2=c`, NAME)).toBe('aü bc')
+    expect(readChunks({ [`${NAME}.0`]: 'a%C3%', [`${NAME}.1`]: 'BC%20b' }, NAME)).toBe('aü b')
   })
 
-  it('returns null when there are no chunks or the first one is missing', () => {
-    expect(readChunksFromCookieString('', NAME)).toBeNull()
-    expect(readChunksFromCookieString(`${NAME}=single; ${NAME}.1=second`, NAME)).toBeNull()
-  })
-
-  it('returns null for malformed chunks', () => {
-    expect(readChunksFromCookieString(`${NAME}.0=broken%E`, NAME)).toBeNull()
+  it.each([
+    ['there are no chunks', { [NAME]: 'single' }],
+    ['the first chunk is missing', { [`${NAME}.1`]: 'b' }],
+    ['a chunk in between is missing', { [`${NAME}.0`]: 'a', [`${NAME}.2`]: 'c' }],
+    ['the value is malformed', { [`${NAME}.0`]: 'broken%E' }]
+  ])('returns null when %s', (_, cookies) => {
+    expect(readChunks(cookies, NAME)).toBeNull()
   })
 })

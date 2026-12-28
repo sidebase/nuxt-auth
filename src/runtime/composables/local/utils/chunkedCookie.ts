@@ -1,130 +1,92 @@
-import { parse } from 'cookie-es'
-import { computed, effectScope, shallowReactive } from 'vue'
-import type { Ref, WritableComputedRef } from 'vue'
+import { serialize } from 'cookie-es'
+import { customRef } from 'vue'
+import type { Ref } from 'vue'
+import type { CookieAttributes, CookieJar, RawCookies } from './cookieJar'
 
 /**
- * Browsers only guarantee 4096 bytes per cookie, which includes the name and its attributes.
- * The values mirror the chunking done by NextAuth/Auth.js.
- *
- * @see https://github.com/nextauthjs/next-auth/blob/v4/packages/next-auth/src/core/lib/cookie.ts
+ * The lowest limit across browsers (Safari), others allow 4096 bytes.
+ * Includes the name, the value and the attributes of a cookie.
  */
-const ALLOWED_COOKIE_SIZE = 4096
-const ESTIMATED_EMPTY_COOKIE_SIZE = 163
-export const COOKIE_CHUNK_SIZE = ALLOWED_COOKIE_SIZE - ESTIMATED_EMPTY_COOKIE_SIZE
+const MAX_COOKIE_SIZE = 4093
 
-/** Options for chunk cookies: values are stored pre-encoded, so they are written and read as-is */
-export const RAW_COOKIE_CODEC = {
-  encode: (value: string) => value,
-  decode: (value: string) => value
+/** How long an encoded value can be to still fit into the cookie `name` */
+export function getMaxValueLength(name: string, attributes: CookieAttributes): number {
+  return MAX_COOKIE_SIZE - serialize(name, '', attributes).length
 }
 
-export function getChunkCookieName(name: string, index: number): string {
-  return `${name}.${index}`
-}
-
-export function splitIntoChunks(value: string, chunkSize = COOKIE_CHUNK_SIZE): string[] {
+function splitIntoChunks(value: string, chunkLength: number): string[] {
   const chunks: string[] = []
-  for (let i = 0; i < value.length; i += chunkSize) {
-    chunks.push(value.slice(i, i + chunkSize))
+  for (let i = 0; i < value.length; i += chunkLength) {
+    chunks.push(value.slice(i, i + chunkLength))
   }
   return chunks
 }
 
-/** Joins chunks, starting from the first one and until one is missing. Returns `null` if there are none or they are malformed */
-function joinChunks(getChunk: (index: number) => string | null | undefined): string | null {
-  let encoded = ''
-  for (let index = 0, chunk = getChunk(0); chunk; chunk = getChunk(++index)) {
-    encoded += chunk
-  }
-  if (!encoded) {
+/** Returns indices of all stored chunks, in no particular order and possibly with gaps */
+function getChunkIndices(cookies: RawCookies, name: string): number[] {
+  const prefix = `${name}.`
+  return Object.keys(cookies)
+    .filter(key => key.startsWith(prefix) && /^\d+$/.test(key.slice(prefix.length)))
+    .map(key => Number(key.slice(prefix.length)))
+}
+
+/** Reads a value stored across chunks. Returns `null` if there are no chunks or some of them are missing or malformed */
+export function readChunks(cookies: RawCookies, name: string): string | null {
+  const { length } = getChunkIndices(cookies, name)
+  const chunks = Array.from({ length }, (_, index) => cookies[`${name}.${index}`])
+  if (length === 0 || chunks.includes(undefined)) {
     return null
   }
 
   try {
-    return decodeURIComponent(encoded)
+    return decodeURIComponent(chunks.join(''))
   }
   catch {
-    // Chunks are malformed (e.g. one of them is missing)
     return null
   }
 }
 
-/** Reads a value stored in chunks directly from a cookie string, e.g. `document.cookie` */
-export function readChunksFromCookieString(cookieString: string, name: string): string | null {
-  const cookies = parse(cookieString, {
-    filter: key => key.startsWith(`${name}.`),
-    decode: RAW_COOKIE_CODEC.decode
-  })
-  return joinChunks(index => cookies[getChunkCookieName(name, index)])
-}
-
 /**
- * Creates a cookie with the given name.
- * - The main cookie (`isChunk: false`) must use the default cookie encoding;
- * - Chunk cookies (`isChunk: true`) must use {@link RAW_COOKIE_CODEC}.
- */
-export type CookieFactory = (name: string, isChunk: boolean) => Ref<string | null | undefined>
-
-/**
- * A cookie-backed ref which transparently splits values that do not fit into a single cookie.
+ * A cookie ref which splits values that do not fit into a single cookie.
  *
- * Values that fit are stored in the cookie `name` exactly like before.
- * Larger values are URI-encoded and stored across `name.0`, `name.1`, ... (like Auth.js does),
- * while the cookie `name` is removed. Chunks which are no longer needed get removed as well.
+ * Values that fit are stored in `mainCookie`, the `useCookie` ref for `name`. Larger values are URI-encoded and stored
+ * across `name.0`, `name.1`, ... (like Auth.js does), while the main cookie is removed.
+ *
+ * Chunks only make sense together, and other tabs or the server can change them at any time.
+ * They are therefore always read from and written to the `jar` as a whole, without keeping them in memory.
  */
 export function createChunkedCookie(
   name: string,
-  createCookie: CookieFactory,
-  chunkSize = COOKIE_CHUNK_SIZE
-): WritableComputedRef<string | null> {
-  const mainCookie = createCookie(name, false)
-
-  // Chunks can be created outside of the component setup, the scope ensures they still get disposed with the component
-  const scope = effectScope()
-  const chunkCookies = shallowReactive<Ref<string | null | undefined>[]>([])
-
-  /** Picks up existing chunks which are not tracked yet */
-  function discoverChunks() {
-    while (true) {
-      const chunkScope = scope.run(() => effectScope())!
-      const chunkCookie = chunkScope.run(() => createCookie(getChunkCookieName(name, chunkCookies.length), true))!
-      if (!chunkCookie.value) {
-        chunkScope.stop()
-        break
-      }
-      chunkCookies.push(chunkCookie)
-    }
-  }
-  discoverChunks()
-
-  function writeChunks(chunks: string[]) {
-    // Another tab may have stored more chunks since, they need to be overwritten or removed
-    discoverChunks()
-
-    while (chunkCookies.length < chunks.length) {
-      const index = chunkCookies.length
-      chunkCookies.push(scope.run(() => createCookie(getChunkCookieName(name, index), true))!)
-    }
-    chunkCookies.forEach((chunkCookie, index) => {
-      chunkCookie.value = chunks[index] ?? null
-    })
+  mainCookie: Ref<string | null | undefined>,
+  jar: CookieJar,
+  attributes: CookieAttributes
+): Ref<string | null> {
+  function getChunks(value: string | null): string[] {
+    const encoded = encodeURIComponent(value ?? '')
+    return encoded.length > getMaxValueLength(name, attributes)
+      // Reserve space for a two-digit index
+      ? splitIntoChunks(encoded, getMaxValueLength(`${name}.00`, attributes))
+      : []
   }
 
-  return computed({
-    get() {
-      return mainCookie.value ?? joinChunks(index => chunkCookies[index]?.value)
-    },
+  return customRef(() => ({
+    get: () => mainCookie.value ?? readChunks(jar.read(), name),
     set(value) {
-      const encoded = value === null || value === undefined ? null : encodeURIComponent(value)
+      const chunks = getChunks(value)
+      const mainValue = chunks.length > 0 ? null : value
+      const storedCookies = jar.read()
 
-      if (encoded === null || encoded.length <= chunkSize) {
-        mainCookie.value = value ?? null
-        writeChunks([])
+      mainCookie.value = mainValue
+      // `useCookie` does not write when its ref was empty already, but another tab may have stored a value since
+      if (mainValue === null && storedCookies[name] !== undefined) {
+        jar.write(name, null, attributes)
       }
-      else {
-        mainCookie.value = null
-        writeChunks(splitIntoChunks(encoded, chunkSize))
-      }
+
+      // Write all chunks even when only some have changed, otherwise they would expire at different times
+      chunks.forEach((chunk, index) => jar.write(`${name}.${index}`, chunk, attributes))
+      getChunkIndices(storedCookies, name)
+        .filter(index => index >= chunks.length)
+        .forEach(index => jar.write(`${name}.${index}`, null, attributes))
     }
-  })
+  }))
 }

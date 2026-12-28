@@ -8,7 +8,8 @@ import { getRequestURLWN } from '../common/getRequestURL'
 import { ERROR_PREFIX } from '../../utils/logger'
 import { determineCallbackUrl } from '../../utils/callbackUrl'
 import { formatToken } from './utils/token'
-import { readChunksFromCookieString } from './utils/chunkedCookie'
+import { readChunks } from './utils/chunkedCookie'
+import { browserCookieJar } from './utils/cookieJar'
 import { useAuthState } from './useAuthState'
 // @ts-expect-error - #auth not defined
 import type { SessionData } from '#auth'
@@ -175,7 +176,7 @@ export function useAuth(): UseAuthReturn {
 
     let tokenValue = token.value
     // For cached responses, return the token directly from the cookie
-    tokenValue ??= formatToken(_internal.rawTokenCookie.value ?? readBrowserCookie(config.token.cookieName), config)
+    tokenValue ??= formatToken(_internal.rawTokenCookie.value, config)
 
     if (!tokenValue && !getSessionOptions?.force) {
       loading.value = false
@@ -317,7 +318,7 @@ function readBrowserCookie(name: string): string | null {
   const value = parse(document.cookie, { filter: key => key === name })[name]
   if (value === undefined) {
     // Long tokens are split across several cookies
-    return readChunksFromCookieString(document.cookie, name)
+    return readChunks(browserCookieJar.read(), name)
   }
   try {
     // `useCookie` stores strings that look like JSON (e.g. `123`) wrapped in quotes
