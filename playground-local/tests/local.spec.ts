@@ -370,8 +370,18 @@ describe('local Provider', async () => {
 
     const setCookies = response.headers.getSetCookie()
     expect(setCookies.filter(cookie => cookie.startsWith('auth.token='))).toEqual([])
-    // Chunks that were written in between should not be sent
-    expect(setCookies.filter(cookie => cookie.includes('xxx'))).toEqual([])
+    // The replacement was stored in chunks, these should be removed again
+    expect(setCookies.map(cookie => cookie.split(';').slice(0, 2).join(';'))).toEqual([
+      'auth.token.0=; Max-Age=0',
+      'auth.token.1=; Max-Age=0'
+    ])
+  })
+
+  it('does not remove incomplete token chunks on the server', async () => {
+    // Another tab may sign in before the response arrives, its chunks would get removed
+    const response = await fetch(url('/'), { headers: { cookie: 'auth.token.1=a' } })
+    expect(response.status).toBe(200)
+    expect(response.headers.getSetCookie()).toEqual([])
   })
 
   it('removes incomplete token chunks', async () => {

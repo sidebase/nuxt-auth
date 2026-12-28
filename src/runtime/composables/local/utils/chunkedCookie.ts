@@ -15,6 +15,19 @@ export function getMaxValueLength(name: string, attributes: CookieAttributes): n
   return MAX_COOKIE_SIZE - serialize(name, '', attributes).length
 }
 
+/** Encodes a value like `useCookie` does by default: strings that would be parsed as JSON get wrapped in quotes */
+function encodeLikeUseCookie(value: string): string {
+  try {
+    if (typeof JSON.parse(value) !== 'string') {
+      return encodeURIComponent(JSON.stringify(value))
+    }
+  }
+  catch {
+    // Not JSON, this is the case for most tokens
+  }
+  return encodeURIComponent(value)
+}
+
 function splitIntoChunks(value: string, chunkLength: number): string[] {
   if (chunkLength <= 0) {
     throw new Error(`${ERROR_PREFIX} the name and attributes of the token cookie are too long`)
@@ -69,9 +82,7 @@ export function createChunkedCookie(
     if (value === null) {
       return []
     }
-    // `useCookie` wraps strings that look like JSON in quotes and escapes them, always consider that for simplicity
-    const mainLength = encodeURIComponent(JSON.stringify(value)).length
-    return mainLength > getMaxValueLength(name, attributes)
+    return encodeLikeUseCookie(value).length > getMaxValueLength(name, attributes)
       // Reserve space for a two-digit index
       ? splitIntoChunks(encodeURIComponent(value), getMaxValueLength(`${name}.00`, attributes))
       : []
@@ -83,10 +94,13 @@ export function createChunkedCookie(
       .forEach(index => jar.write(`${name}.${index}`, null, attributes))
   }
 
-  // Clean up incomplete chunks, as no one would do it on sign-out when there is no token
-  const initialCookies = jar.read()
-  if (readChunks(initialCookies, name) === null) {
-    removeChunks(initialCookies, 0)
+  // Clean up incomplete chunks, as no one would do it on sign-out when there is no token.
+  // Not on the server: another tab may sign in before the response arrives, which would then remove its chunks.
+  if (!import.meta.server) {
+    const storedCookies = jar.read()
+    if (readChunks(storedCookies, name) === null) {
+      removeChunks(storedCookies, 0)
+    }
   }
 
   return customRef(() => ({

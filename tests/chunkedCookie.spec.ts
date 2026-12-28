@@ -5,8 +5,7 @@ import type { CookieJar } from '../src/runtime/composables/local/utils/cookieJar
 
 const NAME = 'auth.token'
 const ATTRIBUTES = { path: '/', maxAge: 1800, sameSite: 'lax' } as const
-/** Reserves space for the quotes `useCookie` may add (`%22`) */
-const MAX_MAIN_LENGTH = getMaxValueLength(NAME, ATTRIBUTES) - 6
+const MAX_MAIN_LENGTH = getMaxValueLength(NAME, ATTRIBUTES)
 const CHUNK_LENGTH = getMaxValueLength(`${NAME}.00`, ATTRIBUTES)
 
 /** Cookies shared between tabs. Remembers which cookies were written */
@@ -68,7 +67,7 @@ describe('createChunkedCookie', () => {
   it('splits values that do not fit across several cookies', () => {
     const storage = createJar()
     const cookie = openTab(storage)
-    const value = 'x'.repeat(getMaxValueLength(NAME, ATTRIBUTES) + 1)
+    const value = 'x'.repeat(MAX_MAIN_LENGTH + 1)
 
     cookie.value = value
 
@@ -137,11 +136,13 @@ describe('createChunkedCookie', () => {
     expect(storage.written).toEqual([`${NAME}.0`, `${NAME}.1`])
   })
 
-  it('splits strings that `useCookie` would escape as JSON', () => {
+  // These fit when only URI-encoded, but not with the additional escaping
+  it.each([
+    ['numbers', '1'.repeat(MAX_MAIN_LENGTH)],
+    ['arrays', JSON.stringify(Array.from({ length: 370 }).fill('a'))]
+  ])('splits strings that `useCookie` would escape as JSON (%s)', (_, value) => {
     const storage = createJar()
-    // Fits when only URI-encoded, but not with the additional escaping
-    const value = JSON.stringify(Array.from({ length: 370 }).fill('a'))
-    expect(encodeURIComponent(value).length).toBeLessThan(MAX_MAIN_LENGTH)
+    expect(encodeURIComponent(value).length).toBeLessThanOrEqual(MAX_MAIN_LENGTH)
 
     openTab(storage).value = value
 
